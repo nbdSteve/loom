@@ -14,6 +14,7 @@
  */
 package dev.loom.mind
 
+import dev.loom.body.PIVOTAL_THREAT_DISTANCE_BLOCKS
 import dev.loom.contract.DecisionImportance
 import dev.loom.contract.Perception
 import dev.loom.contract.Trigger
@@ -48,17 +49,6 @@ fun importanceOf(trigger: Trigger): DecisionImportance =
         is Trigger.Damaged -> DecisionImportance.PIVOTAL
         is Trigger.ThreatSighted -> threatImportance(trigger)
     }
-
-/**
- * How close a threat has to be before its sighting is worth the frontier model.
- *
- * Deliberately the same eight blocks a body may be *sent*, because that is the range
- * in which the agent's own options - retreat included - are still real: a threat
- * further off than the body can act over is news rather than a crisis. Named here
- * rather than written into the branch so the two facts stay tied together when
- * either moves.
- */
-const val PIVOTAL_THREAT_DISTANCE_BLOCKS: Double = 8.0
 
 /**
  * The tier one threat sighting warrants, given what the body already verified.

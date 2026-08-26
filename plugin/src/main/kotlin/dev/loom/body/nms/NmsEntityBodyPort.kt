@@ -19,6 +19,7 @@ import dev.loom.body.BodyEventLog
 import dev.loom.body.BodyLocation
 import dev.loom.body.BodyPort
 import dev.loom.body.BodySpawnResult
+import dev.loom.body.EntityRefs
 import dev.loom.body.EventTag
 import dev.loom.body.IntentOutcome
 import dev.loom.body.Metabolism
@@ -61,6 +62,15 @@ class NmsEntityBodyPort(
     private val mortality = Mortality()
     private val metabolism = Metabolism()
     private val vitalsWatch = VitalsWatch(journal)
+
+    /**
+     * The handles this port has issued for the creatures its agents observed.
+     *
+     * Held by the port rather than by a body because a handle belongs to the agent's
+     * request: a body replaced by a dimension transit must not invalidate a decision
+     * already in flight about a creature the agent saw before it crossed.
+     */
+    private val refs = EntityRefs()
 
     /**
      * The one path-request budget, shared by every agent.
@@ -230,7 +240,7 @@ class NmsEntityBodyPort(
         // was handed rather than a second sample of it. The body's health rides on the change
         // and death records instead of being restated here.
         val energy = metabolism.energyOf(agentId)
-        val perception = capturePerception(agentId, body, energy, trigger, currentTick())
+        val perception = body.capturePerception(agentId, energy, trigger, currentTick(), refs)
         val reserve = reserveVitals(energy)
         vitalsWatch.noted(agentId, reserve)
         journal.recordPerception(
@@ -395,6 +405,7 @@ class NmsEntityBodyPort(
         val reserve = reserveVitals(metabolism.energyOf(agentId))
         bodies.remove(agentId)?.discard()
         vitalsWatch.forget(agentId)
+        refs.forget(agentId)
         if (mortality.recordDeath(agentId)) {
             journal.record(
                 agentId,

@@ -19,10 +19,14 @@ package dev.loom.body.nms
 
 import dev.loom.body.AgentId
 import dev.loom.body.AgentVitals
+import dev.loom.body.EntityRefs
 import dev.loom.body.PerceptionBound.Bounded
 import dev.loom.body.PerceptionBound.Measured
+import dev.loom.body.RefResolution
+import dev.loom.body.ThreatCandidate
 import dev.loom.body.WorldClock
 import dev.loom.body.bodyPerceptionBound
+import dev.loom.body.huntsVillagers
 import dev.loom.contract.Bearing
 import dev.loom.contract.DecisionImportance
 import dev.loom.contract.Observation
@@ -61,16 +65,22 @@ private val BOUND = bodyPerceptionBound()
  * ordinary perception, so an agent reacts to its own need through the cognition loop
  * it already has rather than through a mechanism of its own.
  */
-internal fun capturePerception(
+internal fun LoomBodyEntity.capturePerception(
     agentId: AgentId,
-    body: LoomBodyEntity,
     energy: Double,
     trigger: Trigger,
     capturedTick: Long,
+    refs: EntityRefs,
 ): Perception {
+    val body = this
     val nearby = observationsAround(body)
+    val requestId = UUID.randomUUID().toString()
+    // One handle per living thing, in the order the bound kept them, so a decision can
+    // name one creature back to the body. Minted from the trimmed list rather than the
+    // candidates, so nothing is bound that the mind will never be shown.
+    val bound = refs.issue(agentId, requestId, nearby.shown.map { it.thing.uuid })
     return Perception(
-        requestId = UUID.randomUUID().toString(),
+        requestId = requestId,
         agentId = agentId.value,
         trigger = trigger,
         // Every snapshot captured here is routine; importance is classified by the
@@ -86,7 +96,7 @@ internal fun capturePerception(
                 inventorySummary = emptyList(),
                 world = worldStateOf(body.level()),
             ),
-        surroundings = nearby.shown.map { observationOf(body, it) },
+        surroundings = nearby.shown.mapIndexed { at, seen -> observationOf(body, seen, bound[at].handle) },
         // Only what the *count* bound dropped. Everything the distance filter and the
         // living-entity filter refused was never an observation, so counting it here
         // would tell the mind it was blind to things it was never able to see.
@@ -160,10 +170,18 @@ private fun observationsAround(body: LoomBodyEntity): Bounded<Measured<LivingEnt
     return BOUND.nearest(nearby) { body.distanceTo(it).toDouble() }
 }
 
-/** Describes [seen] - a thing near [body], already measured - as [body] perceives it. */
+/**
+ * Describes [seen] - a thing near [body], already measured - as [body] perceives it.
+ *
+ * [handle] is the request-scoped name the mind may use to point back at this creature.
+ * Every living thing reported carries one: a description cannot distinguish two zombies
+ * the same distance away in the same direction, and an observation the mind can see and
+ * cannot name is indistinguishable on the wire from a block.
+ */
 private fun observationOf(
     body: LoomBodyEntity,
     seen: Measured<LivingEntity>,
+    handle: String,
 ): Observation {
     val other = seen.thing
     return Observation(
@@ -178,8 +196,45 @@ private fun observationOf(
         // field of view: the body's facing is not consulted, and the brief the mind is
         // given says so.
         visible = body.hasLineOfSight(other),
+        ref = handle,
     )
 }
+
+/**
+ * The hostiles in [perception], as the threat rule needs them.
+ *
+ * Read back out of the perception rather than off the world a second time, so the scene
+ * the watch judges is exactly the scene the mind was shown - same bound, same distances,
+ * same nearest-first order, same tick. A second read would let a run report a threat at a
+ * distance no perception ever stated.
+ *
+ * Each candidate's subject comes back through [refs], which is the only thing that can
+ * turn a handle into a creature. An observation whose handle no longer resolves is
+ * dropped: without a subject the watch could not tell this hostile from the next one, and
+ * guessing is how a body ends up fleeing the wrong zombie.
+ */
+internal fun threatsIn(
+    agentId: AgentId,
+    perception: Perception,
+    refs: EntityRefs,
+): List<ThreatCandidate> =
+    perception.surroundings
+        .filter { huntsVillagers(it.what) }
+        .mapNotNull { seen ->
+            val handle = seen.ref ?: return@mapNotNull null
+            val subject = refs.resolve(agentId, perception.requestId, handle)
+            if (subject !is RefResolution.Bound) {
+                return@mapNotNull null
+            }
+            ThreatCandidate(
+                subject = subject.subject,
+                what = seen.what,
+                ref = handle,
+                distance = seen.distance,
+                direction = seen.direction,
+                visible = seen.visible,
+            )
+        }
 
 /**
  * The horizontal bearing from [body] to [other], as the engine's nearest axis.

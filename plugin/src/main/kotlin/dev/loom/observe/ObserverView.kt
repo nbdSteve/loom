@@ -87,6 +87,7 @@ class ObserverView(
             BodyEvent.DIED -> Note("DIED. Permadeath: this agent will not return.", ObserverLevel.ALARM)
             BodyEvent.TRAVELLED -> Note("crossed into another dimension", ObserverLevel.CONCERN)
             BodyEvent.CONVERTED -> convertedNote(record.outcome)
+            BodyEvent.THREAT_SUPPRESSED -> suppressedThreatNote(record.outcome)
             BodyEvent.WORLD_HOLD_FAILED -> Note(HOLD_FAILURE_CAVEAT, ObserverLevel.ALARM)
             // Every tick for a walking agent: the gauge and the activity already say it.
             BodyEvent.MOVED -> null
@@ -124,7 +125,26 @@ class ObserverView(
             BodyEvent.CONVERTED,
             BodyEvent.WORLD_LOADED,
             BodyEvent.WORLD_HOLD_FAILED,
+            BodyEvent.THREAT_SUPPRESSED,
             -> false
+        }
+
+    /**
+     * What an operator is told when a threat did not reach the agent's mind.
+     *
+     * The caveat on an agent that appears to be ignoring something hunting it: without
+     * it, a watcher sees a zombie walk up to a standing agent and reads a decision that
+     * was never made. Read from the outcome tag rather than the record's prose, which
+     * this package may not look at - and the nightly ceiling is an alarm rather than a
+     * concern, because there the run's own budget has started shaping its findings.
+     */
+    private fun suppressedThreatNote(outcome: String?): Note =
+        when (outcome) {
+            EventTag.THREAT_OVER_NIGHTLY_CAP ->
+                Note("a threat is in view and tonight's threat budget is spent", ObserverLevel.ALARM)
+            EventTag.THREAT_UNCHANGED ->
+                Note("a threat is in view, unchanged since it was reported", ObserverLevel.CONCERN)
+            else -> Note("a threat is in view, reported too recently to ask again", ObserverLevel.CONCERN)
         }
 
     private fun decidedNote(record: BodyEventRecord): Note {

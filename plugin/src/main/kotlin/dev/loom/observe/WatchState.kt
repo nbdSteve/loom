@@ -222,6 +222,7 @@ private fun bodilessAfter(
         BodyEvent.ENERGY_CHANGED,
         BodyEvent.HEALTH_CHANGED,
         BodyEvent.TRAVELLED,
+        BodyEvent.THREAT_SUPPRESSED,
         BodyEvent.WORLD_LOADED,
         BodyEvent.WORLD_HOLD_FAILED,
         -> state.hasNoBody
@@ -273,6 +274,9 @@ private fun activityAfter(
         BodyEvent.ENERGY_CHANGED,
         BodyEvent.HEALTH_CHANGED,
         BodyEvent.DECISION_DISCARDED,
+        // A threat Loom did not report is news about what the *mind* was asked, not about
+        // what the body is doing: the agent goes on standing, walking or resting.
+        BodyEvent.THREAT_SUPPRESSED,
         -> state.activity
         // World-level, and true of every agent at once rather than of this one.
         BodyEvent.WORLD_LOADED,
