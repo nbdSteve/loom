@@ -629,7 +629,7 @@ mod tests {
 
         assert_eq!(
             generations,
-            vec!["4", "4", "4"],
+            vec!["5", "5", "5"],
             "every tier's prompt version must name the same generation of the shared brief"
         );
     }

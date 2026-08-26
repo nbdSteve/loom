@@ -345,7 +345,8 @@ mod tests {
     use crate::config::{ConfigError, Env};
     use crate::router::{ModelCatalog, Router};
     use loom_contract::{
-        DayPhase, DecisionImportance, Intent, Perception, SelfState, Trigger, WorldState,
+        Bearing, DayPhase, DecisionImportance, Intent, Observation, Perception, SelfState, Trigger,
+        WorldState,
     };
 
     fn router() -> Router {
@@ -388,6 +389,24 @@ mod tests {
         })
     }
 
+    /// The same perception, with one living thing in view carrying `handle`.
+    ///
+    /// A flee names a ref rather than a species, so a scene with nothing
+    /// ref-carrying in it is a scene the stand-in has nothing to flee from. That
+    /// makes the ref part of the setup of any test about damage rather than
+    /// something such a test can leave out.
+    fn in_view(mut seen: Perception, what: &str, handle: &str) -> Perception {
+        seen.surroundings.push(Observation {
+            what: what.to_owned(),
+            distance: 3.0,
+            direction: Bearing::North,
+            vertical_offset: 0.0,
+            visible: true,
+            entity_ref: Some(handle.to_owned()),
+        });
+        seen
+    }
+
     /// The same perception, from an agent whose reserve is down to `energy`.
     fn drained(seen: Perception, energy: f64) -> Perception {
         Perception {
@@ -400,13 +419,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_threat_makes_the_body_flee_its_source() {
-        let seen = perception(
-            Trigger::Damaged {
-                amount: 6,
-                source: "zombie".to_owned(),
-            },
-            DecisionImportance::Pivotal,
+    async fn a_threat_makes_the_body_flee_the_nearest_thing_it_can_name() {
+        // The damage trigger names the species that hurt the agent; `Flee` names a
+        // ref the body issued. Handing the species name back would be a handle the
+        // body never minted, so the stand-in reads the ref off the scene instead.
+        let seen = in_view(
+            perception(
+                Trigger::Damaged {
+                    amount: 6,
+                    source: "zombie".to_owned(),
+                },
+                DecisionImportance::Pivotal,
+            ),
+            "zombie",
+            "e1",
         );
         let draft = ScriptedBackend
             .draft(&router().route(seen.importance), &seen)
@@ -415,7 +441,53 @@ mod tests {
         assert_eq!(
             draft.intent,
             Intent::Flee {
-                from: "zombie".to_owned()
+                from: "e1".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn damage_with_nothing_nameable_in_sight_idles_rather_than_inventing_a_ref() {
+        // The failure this rules out is the tempting one: falling back to the damage
+        // `source` would put a species name where the body expects a handle it
+        // issued, and the body would refuse it - so the agent would have spent a
+        // pivotal decision on an action that could never be carried out.
+        let seen = perception(
+            Trigger::Damaged {
+                amount: 6,
+                source: "zombie".to_owned(),
+            },
+            DecisionImportance::Pivotal,
+        );
+        let draft = ScriptedBackend::draft_now(&router().route(seen.importance), &seen);
+        assert_eq!(draft.intent, Intent::Idle);
+        assert!(
+            draft.reasoning.contains("nothing in sight can be named"),
+            "the reasoning must say why it did not run, got {reasoning:?}",
+            reasoning = draft.reasoning
+        );
+    }
+
+    #[test]
+    fn a_threat_sighting_flees_the_ref_the_trigger_already_carries() {
+        // The one trigger that needs no lookup: a sighting was verified by the body
+        // and arrives with the ref of the exact creature it verified.
+        let seen = perception(
+            Trigger::ThreatSighted {
+                threat: "zombie".to_owned(),
+                entity_ref: "e7".to_owned(),
+                distance: 5.0,
+                direction: Bearing::North,
+                visible: true,
+                reachable: true,
+            },
+            DecisionImportance::Pivotal,
+        );
+        let draft = ScriptedBackend::draft_now(&router().route(seen.importance), &seen);
+        assert_eq!(
+            draft.intent,
+            Intent::Flee {
+                from: "e7".to_owned()
             }
         );
     }
@@ -433,6 +505,14 @@ mod tests {
             },
             Trigger::BlockSighted {
                 block: "diamond_ore".to_owned(),
+            },
+            Trigger::ThreatSighted {
+                threat: "pillager".to_owned(),
+                entity_ref: "e2".to_owned(),
+                distance: 9.0,
+                direction: Bearing::West,
+                visible: false,
+                reachable: true,
             },
             Trigger::GoalReview,
         ];
@@ -506,6 +586,7 @@ mod tests {
             DecisionImportance::Pivotal,
         );
         seen.self_state.health = f64::from(19.9_f32);
+        let seen = in_view(seen, "zombie", "e1");
 
         let draft = ScriptedBackend::draft_now(&router().route(seen.importance), &seen);
 
@@ -520,12 +601,16 @@ mod tests {
         // Resting is a goal-review rule, not a reflex: an exhausted agent being
         // eaten still runs. Losing this would have a body sit down under attack.
         let seen = drained(
-            perception(
-                Trigger::Damaged {
-                    amount: 6,
-                    source: "zombie".to_owned(),
-                },
-                DecisionImportance::Pivotal,
+            in_view(
+                perception(
+                    Trigger::Damaged {
+                        amount: 6,
+                        source: "zombie".to_owned(),
+                    },
+                    DecisionImportance::Pivotal,
+                ),
+                "zombie",
+                "e1",
             ),
             0.0,
         );
@@ -533,7 +618,7 @@ mod tests {
         assert_eq!(
             draft.intent,
             Intent::Flee {
-                from: "zombie".to_owned()
+                from: "e1".to_owned()
             }
         );
     }
