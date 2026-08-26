@@ -1,0 +1,213 @@
+package dev.loom.body
+
+import org.junit.jupiter.api.Test
+import java.util.UUID
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * A retreat that lasts, without a world.
+ *
+ * The engine half of a hop is two calls and needs a live `Level`; what is pinned here is
+ * the whole of what a tick may *ask* of an active retreat. Every case is measured against
+ * the in-world death that asked for it: a body given a good target walked it in about a
+ * second, arrived, and stood still for four seconds while a zombie closed ten blocks and
+ * killed it, and the one continuation that was attempted arrived while knockback had the
+ * body off the ground and was refused by a ground navigator that will not search mid-air.
+ */
+class ActiveRetreatTest {
+    private val agent = AgentId("runner")
+    private val zombie: UUID = UUID.fromString("00000000-0000-4000-8000-000000000001")
+    private val other: UUID = UUID.fromString("00000000-0000-4000-8000-000000000002")
+
+    /** A retreat already running against [zombie], routed on tick 0. */
+    private fun retreating(): ActiveRetreats =
+        ActiveRetreats().apply {
+            assertTrue(attempted(agent, RetreatAttempt.Routed(zombie, "retreating to 1,2,3"), tick = 0))
+        }
+
+    private fun ActiveRetreats.stepAt(
+        tick: Long,
+        standing: ThreatStanding = ThreatStanding.IN_RANGE,
+        routeRunning: Boolean = false,
+        grounded: Boolean = true,
+    ) = next(agent, tick, standing, routeRunning, grounded)
+
+    @Test
+    fun `a route that has ended is continued while the same threat is still in range`() {
+        // The defect this whole file exists for. Nothing acted on a route ending, so one
+        // Flee was one hop and the agent stood still for the rest of the debounce window.
+        assertEquals(
+            RetreatStep.Route(zombie),
+            retreating().stepAt(tick = RETREAT_RETRY_CADENCE_TICKS),
+        )
+    }
+
+    @Test
+    fun `a body still walking its route is asked for nothing`() {
+        // A live route is already the retreat. Asking would spend a path-search token out
+        // of the per-tick bucket to replace a good route with a shorter one.
+        assertEquals(
+            RetreatStep.Hold,
+            retreating().stepAt(tick = 500, routeRunning = true),
+        )
+    }
+
+    @Test
+    fun `continuations are bounded by their own cadence, not tried every tick`() {
+        val retreats = retreating()
+
+        for (tick in 1 until RETREAT_RETRY_CADENCE_TICKS) {
+            assertEquals(RetreatStep.Hold, retreats.stepAt(tick), "tick $tick is inside the cadence")
+        }
+        assertEquals(RetreatStep.Route(zombie), retreats.stepAt(RETREAT_RETRY_CADENCE_TICKS))
+    }
+
+    @Test
+    fun `a cornered agent does not sample the ground every tick`() {
+        // The cost being bounded is *asking*: a `chooseRetreat` sample and a path search.
+        // A retreat whose continuation is refused for the ground it is standing on would
+        // otherwise pay both twenty times a second for as long as it was hunted.
+        assertTrue(RETREAT_RETRY_CADENCE_TICKS > 1, "asking every tick is what the cadence exists to stop")
+        assertTrue(
+            RETREAT_RETRY_CADENCE_TICKS < THREAT_DEBOUNCE_TICKS,
+            "a continuation must be far cheaper and far more frequent than another model call",
+        )
+    }
+
+    @Test
+    fun `an airborne attempt keeps the retreat and waits for the ground`() {
+        // The second live defect. A body being hit is off the ground, a ground navigator
+        // will not search there, and the flee was refused outright - one of a night's eight
+        // pivotal model calls spent on nothing, with nothing to retry it.
+        val retreats = ActiveRetreats()
+
+        assertTrue(retreats.attempted(agent, RetreatAttempt.Grounding(zombie), tick = 0))
+        assertEquals(zombie, retreats.threatOf(agent), "the retreat is retained, not refused")
+        // Still in the air at the cadence: held, and nothing is recorded a second time.
+        assertEquals(RetreatStep.Hold, retreats.stepAt(RETREAT_RETRY_CADENCE_TICKS, grounded = false))
+        // Back on its feet: routed, with no further cognition spent.
+        assertEquals(RetreatStep.Route(zombie), retreats.stepAt(RETREAT_RETRY_CADENCE_TICKS))
+    }
+
+    @Test
+    fun `getting out of range ends the retreat as safety rather than as failure`() {
+        val retreats = retreating()
+
+        assertEquals(
+            RetreatStep.Ended(RetreatEnd.SAFE),
+            retreats.stepAt(RETREAT_RETRY_CADENCE_TICKS, ThreatStanding.OUT_OF_RANGE),
+        )
+        // Ended once: the state is gone, so the transition cannot be journaled twice.
+        assertNull(retreats.threatOf(agent))
+        assertEquals(RetreatStep.Hold, retreats.stepAt(500))
+    }
+
+    @Test
+    fun `a threat that is dead, despawned or in another dimension ends the retreat`() {
+        val retreats = retreating()
+
+        assertEquals(
+            RetreatStep.Ended(RetreatEnd.THREAT_GONE),
+            retreats.stepAt(RETREAT_RETRY_CADENCE_TICKS, ThreatStanding.GONE),
+        )
+        assertNull(retreats.threatOf(agent))
+    }
+
+    @Test
+    fun `the threat is checked before the route, so a resolved threat stops a running route`() {
+        // An agent that has got away has nothing to run from, and a retreat that waited for
+        // its current route to end first would keep running from something that is not there.
+        assertEquals(
+            RetreatStep.Ended(RetreatEnd.THREAT_GONE),
+            retreating().stepAt(1, ThreatStanding.GONE, routeRunning = true),
+        )
+    }
+
+    @Test
+    fun `a later intent that is not a flight supersedes the retreat exactly once`() {
+        val retreats = retreating()
+
+        assertTrue(retreats.superseded(agent), "the intent that took a retreat over says so")
+        assertFalse(retreats.superseded(agent), "and every later intent says nothing")
+        assertEquals(RetreatStep.Hold, retreats.stepAt(500))
+    }
+
+    @Test
+    fun `a later flight replaces the threat rather than adding one`() {
+        val retreats = retreating()
+
+        assertTrue(retreats.attempted(agent, RetreatAttempt.Routed(other, "retreating to 4,5,6"), tick = 40))
+        assertEquals(other, retreats.threatOf(agent), "an agent has one body and runs from one thing")
+        // And the new attempt resets the cadence: it is an attempt like any other.
+        assertEquals(RetreatStep.Hold, retreats.stepAt(40 + RETREAT_RETRY_CADENCE_TICKS - 1))
+        assertEquals(RetreatStep.Route(other), retreats.stepAt(40 + RETREAT_RETRY_CADENCE_TICKS))
+    }
+
+    @Test
+    fun `a body that has ended takes its retreat with it`() {
+        val retreats = retreating()
+
+        retreats.forget(agent)
+
+        assertNull(retreats.threatOf(agent))
+        assertEquals(RetreatStep.Hold, retreats.stepAt(500), "no successor body continues a dead agent's flight")
+    }
+
+    @Test
+    fun `a grounded refusal ends the retreat instead of retrying it for ever`() {
+        // Every one of the five refusals is a fact about the run rather than something to
+        // retry, and the body has already been stopped by the time one is answered. A
+        // retreat that stayed active would be an endless search against ground that has
+        // already said no.
+        for (refusal in everyRefusal) {
+            val retreats = retreating()
+
+            assertFalse(retreats.attempted(agent, RetreatAttempt.Refused(refusal), tick = 40), "$refusal")
+
+            assertNull(retreats.threatOf(agent), "$refusal")
+            assertEquals(RetreatStep.Hold, retreats.stepAt(500), "$refusal")
+        }
+    }
+
+    @Test
+    fun `waiting for the ground is an acceptance and a refusal is not`() {
+        // Reported as a rejection, a flight that is waiting for the ground would read
+        // afterwards as a flight that never happened - which is exactly what the in-world
+        // record said about an agent that was in fact fleeing.
+        assertTrue(outcomeOf(RetreatAttempt.Grounding(zombie)) is IntentOutcome.Accepted)
+        assertEquals(
+            IntentOutcome.Accepted("retreating to 1,2,3"),
+            outcomeOf(RetreatAttempt.Routed(zombie, "retreating to 1,2,3")),
+        )
+        for (refusal in everyRefusal) {
+            assertEquals(
+                IntentOutcome.Rejected(describe(refusal)),
+                outcomeOf(RetreatAttempt.Refused(refusal)),
+                "$refusal",
+            )
+        }
+    }
+
+    @Test
+    fun `every ending says something different that a record can carry`() {
+        // Total over the enum by construction, and distinct because the four are opposite
+        // facts about the run: an agent that got away, one whose threat died, one that was
+        // given something else to do, and one that was left standing in range.
+        val said = RetreatEnd.entries.map(::describe)
+
+        assertEquals(said.size, said.distinct().size, "two endings must never read the same")
+        assertTrue(said.none { it.isBlank() }, "an ending with nothing to say is one nothing can count")
+    }
+
+    private val everyRefusal =
+        listOf(
+            RetreatRefusal.ThreatForgotten,
+            RetreatRefusal.ThreatUnnamed,
+            RetreatRefusal.ThreatGone,
+            RetreatRefusal.NoRetreat,
+            RetreatRefusal.NoMeaningfulRetreat,
+        )
+}
