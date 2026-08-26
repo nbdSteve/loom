@@ -165,6 +165,22 @@ The three absences collapse into one refusal deliberately: a same-level `getEnti
 An intent with no `requestId` resolves against no request and so reads as `ThreatForgotten`, which is honest - no request of that agent's ever named the threat.
 Every refusal stops the body before answering, for the same reason a refused move does: a route left running would put `moved` records after the `rejected` one and read as movement Loom authorised.
 
+**One accepted flee is a state the body keeps, not one hop, and the tick is what carries it on.**
+`ActiveRetreats` (engine-free, `dev/loom/body/ActiveRetreat.kt`) holds at most one retreat per agent as the threat's `UUID` and the tick of the last attempt, and decides everything about a continuation: the threat is checked before the route, a live route is left alone, and a hop is asked at most once per `RETREAT_RETRY_CADENCE_TICKS` (10).
+`RetreatDrive` (`dev/loom/body/nms/RetreatDrive.kt`) is the two engine reads and the one engine call that state needs, driven from the *actuation* branch of `NmsEntityBodyPort.tick` - so a flight costs a path search out of the same per-tick bucket a walk pays into and never a model call, which is what makes running away something an agent keeps doing between goal reviews.
+`BodyBoundaryTest` forbids `dev.loom.body..` from reaching `dev.loom.mind..` at all, so the tick cannot invoke cognition even by accident.
+An in-world run died of the absence of all this: one hop, arrival, then four seconds standing still inside the debounce window while a zombie closed ten blocks.
+**A ground navigator will not search while its body is off the ground, so a flight asks `onGround()` before it spends anything.**
+`createPath` answers a perfectly reachable retreat with no route at all mid-air, and a body being hit is off the ground, so the same run lost a whole flight and one of the night's eight pivotal model calls with it.
+`fleeFrom` therefore returns `RetreatAttempt.Grounding`, which stops the old route (a flight is not carrying on with it) and *keeps* the retreat to ask again at the cadence.
+That is reported as an `IntentOutcome.Accepted`: a flight waiting to start is not a flight that never happened, which is exactly what the log said about an agent that was in fact fleeing.
+**A refusal at the routing seam is `Unrouted`, never `Refused`.**
+A target past the reach and a tick whose search budget is spent are answers about a *route*; the five `RetreatRefusal`s are answers about a *threat*.
+Both end the retreat and both leave an already-stopped body, but a run that could not tell them apart could not say whether its agents were cornered or merely over budget.
+**Supersession is keyed on an accepted non-`Flee` outcome**, not fired before applying one: an intent the body refused took nothing over, so an unsupported `say` cannot end a flight the mind never meant to end, and a refused move leaves the retreat to re-route at its own cadence.
+Every transition is one `retreating` record with one of `EventTag`'s seven retreat tags, written once and never per tick - a flight held for the ground says nothing a second time, because the attempt that put it there already did.
+`ActiveRetreatTest` is the whole of what a tick may ask; the engine half needs a live `Level` and is only provable on a real server.
+
 **The world clock is derived from the level's own time, and its countdown never reads zero.**
 `SelfState.world` carries `dayPhase`, `isDay` and `ticksUntilNightfall`; `WorldClock` (engine-free) owns what the number means and `level.isDay` answers daylight directly, because a dimension with a fixed time has a day time and no daylight and the agent needs the difference.
 `ticksUntilNightfall` counts to the *next* nightfall and wraps, so during the night it is a whole day rather than zero: zero for the length of a night would read as a nightfall permanently about to happen, and the phase is what says the night is already here.
