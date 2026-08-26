@@ -146,6 +146,16 @@ pub struct Observation {
     /// `false` means the body knows it is there and cannot see it, which is a
     /// different situation from not knowing at all.
     pub visible: bool,
+    /// The handle by which a decision may name this particular thing back to the
+    /// body, present only for a living thing.
+    ///
+    /// A block carries none, because a block is named by its position instead, so
+    /// `None` is a fact about what the observation is rather than an omission. The
+    /// field is named `entity_ref` in Rust and `ref` on the wire because `ref` is a
+    /// keyword here; it is skipped entirely when absent, which is what keeps a
+    /// block observation byte-identical on both sides of the contract.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub entity_ref: Option<String>,
 }
 
 /// The event that triggered cognition. There is intentionally no per-tick
@@ -159,6 +169,30 @@ pub enum Trigger {
     /// The agent's body took damage.
     #[serde(rename = "damaged")]
     Damaged { amount: i64, source: String },
+    /// A living thing that hunts this agent's kind came into the body's view.
+    ///
+    /// Everything the body already verified travels with the trigger, so the mind
+    /// never has to ask a second question to decide whether to run.
+    #[serde(rename = "threatSighted")]
+    ThreatSighted {
+        /// What the thing is, as the body describes it. A description to reason
+        /// with, never the handle.
+        threat: String,
+        /// The handle by which a decision may name this threat back to the body.
+        #[serde(rename = "ref")]
+        entity_ref: String,
+        /// Distance from the agent to the threat, in blocks.
+        distance: f64,
+        /// The horizontal bearing from the agent to the threat.
+        direction: Bearing,
+        /// Whether the body has an unobstructed line of sight to the threat.
+        /// `false` is not safety: something stands between them.
+        visible: bool,
+        /// Whether the engine's own bounded ground search found a route that
+        /// reaches the threat. The result of a search the body already paid for,
+        /// not an invitation to ask for another.
+        reachable: bool,
+    },
     /// A notable block came into the agent's view.
     #[serde(rename = "blockSighted")]
     BlockSighted { block: String },
@@ -211,7 +245,12 @@ pub enum Intent {
     /// Move toward a target block position `[x, y, z]`.
     #[serde(rename = "moveTo")]
     MoveTo { target: [i64; 3] },
-    /// Flee from a named source of threat.
+    /// Move away from one living thing, named by the `ref` it carried in the
+    /// perception being answered.
+    ///
+    /// A ref rather than a name or a type on purpose: two identical creatures are
+    /// different threats, and the body must retreat from the one the mind meant.
+    /// The body resolves it against that one request only.
     #[serde(rename = "flee")]
     Flee { from: String },
     /// Rest, refilling the agent's energy reserve.

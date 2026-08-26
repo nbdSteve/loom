@@ -34,13 +34,13 @@ use crate::config::bounded_to;
 use crate::router::ModelRoute;
 
 /// Prompt version for [`DecisionImportance::Routine`].
-pub const ROUTINE_PROMPT_VERSION: &str = "routine-v4";
+pub const ROUTINE_PROMPT_VERSION: &str = "routine-v5";
 
 /// Prompt version for [`DecisionImportance::Notable`].
-pub const NOTABLE_PROMPT_VERSION: &str = "notable-v4";
+pub const NOTABLE_PROMPT_VERSION: &str = "notable-v5";
 
 /// Prompt version for [`DecisionImportance::Pivotal`].
-pub const PIVOTAL_PROMPT_VERSION: &str = "pivotal-v4";
+pub const PIVOTAL_PROMPT_VERSION: &str = "pivotal-v5";
 
 /// How many surroundings entries reach the prompt.
 ///
@@ -80,12 +80,14 @@ You are the mind of an agent that lives in a Minecraft world through a body you 
 do not directly control. You are told what your body just experienced, and you \
 answer with one action for it to take and your reasoning for taking it.
 
-Your body can do exactly five things:
+Your body accepts exactly five actions:
 - say: speak a line of text out loud.
 - moveTo: walk toward a block position given as whole x, y, z coordinates.
-- flee: move away from a named source of danger.
 - rest: recover, refilling your energy reserve completely.
 - idle: do nothing this time.
+- flee: move away from one living thing, named by the ref it carries. Your body \
+accepts this action but cannot carry it out yet and will refuse it, so choose \
+something else for now.
 
 Facts about your world that should shape every choice:
 - You have one body and one life. If it dies you are gone permanently: there is \
@@ -98,6 +100,10 @@ not let it run low with no plan to rest.
 carries how far away it is, which compass direction it lies in, how far above or \
 below you it is, and whether you can actually see it right now - a thing you \
 cannot see is one you know is there through a wall or round a corner.
+- Some things in your surroundings carry a short ref. A ref is the handle for \
+that one thing in this one message: it is the only way to name it back to your \
+body, it means nothing in any other message, and a thing without one cannot be \
+named at all. Never invent a ref and never reuse one you were given earlier.
 - Being in sight means only that nothing solid stands in the straight line \
 between you and it. It is not a field of view and it has nothing to do with which \
 way your body happens to be facing: everything in your surroundings list is \
@@ -177,6 +183,31 @@ fn trigger_line(trigger: &Trigger) -> String {
         Trigger::Damaged { amount, source } => format!(
             "you took {amount} damage from {source}",
             source = field(source)
+        ),
+        Trigger::ThreatSighted {
+            threat,
+            entity_ref,
+            distance,
+            direction,
+            visible,
+            reachable,
+        } => format!(
+            "you caught sight of {threat} (ref {entity_ref}) that hunts your kind, \
+about {distance} blocks away to the {bearing}, {sight}, and {reach}",
+            threat = field(threat),
+            entity_ref = field(entity_ref),
+            distance = number(*distance),
+            bearing = bearing_word(*direction),
+            sight = if *visible {
+                "in sight"
+            } else {
+                "out of sight behind something"
+            },
+            reach = if *reachable {
+                "it can walk a path to you"
+            } else {
+                "it has no walkable path to you from where it stands"
+            }
         ),
         Trigger::BlockSighted { block } => {
             format!("you caught sight of {block}", block = field(block))
@@ -330,8 +361,9 @@ const fn bearing_word(bearing: Bearing) -> &'static str {
 /// about the rest as their absence, which is the opposite of what the body meant.
 fn observation_phrase(seen: &Observation) -> String {
     format!(
-        "{what} about {distance} blocks away to the {bearing}{height}, {sight}",
+        "{what}{handle} about {distance} blocks away to the {bearing}{height}, {sight}",
         what = field(&seen.what),
+        handle = ref_phrase(seen.entity_ref.as_deref()),
         distance = number(seen.distance),
         bearing = bearing_word(seen.direction),
         height = height_phrase(seen.vertical_offset),
@@ -341,6 +373,18 @@ fn observation_phrase(seen: &Observation) -> String {
             "out of sight behind something"
         }
     )
+}
+
+/// The ref of a living thing, or nothing at all for something that has none.
+///
+/// Absent is ordinary rather than a gap - only a living thing can be acted on as
+/// itself - so nothing is said about its absence, which would otherwise read as an
+/// omission the body regretted.
+fn ref_phrase(entity_ref: Option<&str>) -> String {
+    match entity_ref {
+        Some(handle) => format!(" (ref {handle})", handle = field(handle)),
+        None => String::new(),
+    }
 }
 
 /// How far above or below the agent something is, or nothing if it is level.
@@ -463,6 +507,7 @@ mod tests {
                 direction: Bearing::East,
                 vertical_offset: 2.0,
                 visible: true,
+                entity_ref: None,
             }],
             surroundings_omitted: 0,
         }
@@ -765,6 +810,7 @@ mod tests {
                 direction: Bearing::North,
                 vertical_offset: 0.0,
                 visible: true,
+                entity_ref: None,
             })
             .collect();
         seen.surroundings_omitted = 7;
@@ -792,6 +838,7 @@ mod tests {
                 direction: Bearing::North,
                 vertical_offset: 0.0,
                 visible: true,
+                entity_ref: None,
             })
             .collect();
         seen.surroundings_omitted = -1_000;
@@ -871,6 +918,7 @@ mod tests {
                 direction: Bearing::North,
                 vertical_offset: 0.0,
                 visible: true,
+                entity_ref: None,
             })
             .collect();
         let prompt = render(&router().route(seen.importance), &seen);

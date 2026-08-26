@@ -186,6 +186,16 @@ data class Observation(
      * round a corner - which is a different situation from not knowing at all.
      */
     val visible: Boolean,
+    /**
+     * The handle by which a decision may name this particular thing back to the body,
+     * present only for a living thing.
+     *
+     * A block carries none, because a block is named by its position instead, so
+     * `null` is a fact about what the observation is rather than an omission. Absent
+     * and present are both ordinary, and a mind must never invent one. It is the last
+     * field so a block observation serializes to the same bytes it always did.
+     */
+    val ref: String? = null,
 )
 
 /**
@@ -204,6 +214,40 @@ sealed interface Trigger {
     @Serializable
     @SerialName("damaged")
     data class Damaged(val amount: Long, val source: String) : Trigger
+
+    /**
+     * A living thing that hunts this agent's kind came into the body's view.
+     *
+     * Everything the body already verified travels with the trigger, so the mind never
+     * has to ask a second question to decide whether to run.
+     */
+    @Serializable
+    @SerialName("threatSighted")
+    data class ThreatSighted(
+        /**
+         * What the thing is, as the body describes it. A description to reason with,
+         * never the handle: naming a threat by what it is would leave the body guessing
+         * which of two identical creatures was meant.
+         */
+        val threat: String,
+        /** The handle by which a decision may name this threat back to the body. */
+        val ref: String,
+        /** Distance from the agent to the threat, in blocks. */
+        val distance: Double,
+        /** The horizontal bearing from the agent to the threat. */
+        val direction: Bearing,
+        /**
+         * Whether the body has an unobstructed line of sight to the threat. `false` is
+         * not safety: it means something stands between them.
+         */
+        val visible: Boolean,
+        /**
+         * Whether the engine's own bounded ground search found a route that reaches the
+         * threat. The result of a search the body already paid for, not an invitation
+         * for the mind to ask for another.
+         */
+        val reachable: Boolean,
+    ) : Trigger
 
     /** A notable block came into the agent's view. */
     @Serializable
@@ -280,7 +324,15 @@ sealed interface Intent {
         }
     }
 
-    /** Flee from a named source of threat. */
+    /**
+     * Move away from one living thing, named by the [Observation.ref] it carried in
+     * the perception being answered.
+     *
+     * A ref rather than a name or a type on purpose: two identical creatures are
+     * different threats, and the body must retreat from the one the mind meant. The
+     * body resolves [from] against that one request only, and refuses a ref it did not
+     * issue for that request rather than guessing.
+     */
     @Serializable
     @SerialName("flee")
     data class Flee(val from: String) : Intent

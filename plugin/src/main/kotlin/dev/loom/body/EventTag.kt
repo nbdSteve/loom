@@ -43,6 +43,9 @@ object EventTag {
     /** The agent noticed a block worth reacting to. */
     const val BLOCK_SIGHTED: String = "blockSighted"
 
+    /** The agent noticed a living thing that hunts its kind. */
+    const val THREAT_SIGHTED: String = "threatSighted"
+
     /** The mind chose to rest, which is the one way an agent refills its energy reserve. */
     const val REST: String = "rest"
 
@@ -113,6 +116,7 @@ fun tagOf(trigger: Trigger): String =
         is Trigger.Spoken -> EventTag.SPOKEN
         is Trigger.Damaged -> EventTag.DAMAGED
         is Trigger.BlockSighted -> EventTag.BLOCK_SIGHTED
+        is Trigger.ThreatSighted -> EventTag.THREAT_SIGHTED
     }
 
 /** Names the action the mind chose, without its payload. */

@@ -238,14 +238,37 @@ impl ScriptedBackend {
             // `19.899999618530273`. To a tenth, which is a half-heart, and the exact
             // value stays in the perception where anything counting it will look.
             // The damage `amount` is an integer and needs no such help.
-            Trigger::Damaged { amount, source } => Draft {
-                intent: Intent::Flee {
-                    from: source.clone(),
+            //
+            // `Flee` names a ref rather than a name, and a damage trigger carries
+            // only the name of what hurt the agent - so the stand-in reads the ref
+            // off the nearest observation that has one. Falling back to the damage
+            // `source` would put a creature's name where the body expects a handle
+            // it issued, which the body refuses; naming nothing when nothing in
+            // sight is alive is the honest answer.
+            Trigger::Damaged { amount, source } => match nearest_ref(perception) {
+                Some(handle) => Draft {
+                    intent: Intent::Flee { from: handle },
+                    reasoning: format!(
+                        "took {amount} damage from {source} at health {health:.1}; disengage",
+                        health = perception.self_state.health
+                    ),
                 },
-                reasoning: format!(
-                    "took {amount} damage from {source} at health {health:.1}; disengage",
-                    health = perception.self_state.health
-                ),
+                None => Draft {
+                    intent: Intent::Idle,
+                    reasoning: format!(
+                        "took {amount} damage from {source} at health {health:.1}, and nothing in sight can be named to flee from",
+                        health = perception.self_state.health
+                    ),
+                },
+            },
+            // A threat sighting carries its own ref, so there is nothing to look up.
+            Trigger::ThreatSighted {
+                threat, entity_ref, ..
+            } => Draft {
+                intent: Intent::Flee {
+                    from: entity_ref.clone(),
+                },
+                reasoning: format!("{threat} hunts my kind and is in view; retreat from it"),
             },
             Trigger::BlockSighted { block } => {
                 let [x, y, z] = perception.self_state.position;
@@ -297,6 +320,18 @@ impl ModelBackend for ScriptedBackend {
         // that is already complete says so to its caller.
         std::future::ready(Ok(Self::draft_now(route, perception)))
     }
+}
+
+/// The ref of the nearest observed living thing, if the scene holds one.
+///
+/// The body already sorted `surroundings` nearest-first, and only a living thing
+/// carries a ref, so the first ref in the list is the nearest thing that can be
+/// named. `None` says the scene holds nothing nameable rather than nothing at all.
+fn nearest_ref(perception: &Perception) -> Option<String> {
+    perception
+        .surroundings
+        .iter()
+        .find_map(|seen| seen.entity_ref.clone())
 }
 
 #[cfg(test)]
