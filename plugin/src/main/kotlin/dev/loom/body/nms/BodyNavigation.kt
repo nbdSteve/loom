@@ -30,16 +30,15 @@ import dev.loom.body.RETREAT_SEARCH_ATTEMPTS
 import dev.loom.body.RETREAT_SEARCH_HORIZONTAL_BLOCKS
 import dev.loom.body.RETREAT_SEARCH_VERTICAL_BLOCKS
 import dev.loom.body.RefResolution
+import dev.loom.body.RetreatAttempt
 import dev.loom.body.RetreatChoice
 import dev.loom.body.RetreatRefusal
 import dev.loom.body.WALK_SPEED_MODIFIER
 import dev.loom.body.Walker
 import dev.loom.body.blocksApart
 import dev.loom.body.chooseRetreat
-import dev.loom.body.describe
 import dev.loom.body.refusalFor
 import net.minecraft.core.BlockPos
-import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.ai.navigation.PathNavigation
 import net.minecraft.world.entity.ai.util.LandRandomPos
@@ -123,7 +122,17 @@ internal fun LoomBodyEntity.fleeFrom(
     threat: LivingEntity,
     movement: NavigationPolicy,
     tick: Long,
-): IntentOutcome {
+): RetreatAttempt {
+    // Asked before anything is spent, because a ground navigator will not search while its
+    // body is off the ground and a body being hit is off the ground: `createPath` would
+    // answer a perfectly reachable retreat with no route at all. An in-world run lost a
+    // whole flight that way, and one of a night's eight pivotal model calls with it. The
+    // route the body was walking still stops - a flight is not carrying on with the old
+    // route - but the retreat is kept and asked again once the body is back on its feet.
+    if (!onGround()) {
+        stopWalking()
+        return RetreatAttempt.Grounding(threat.uuid)
+    }
     val here = whereItIs()
     val threatAt = threat.position()
     val offered =
@@ -139,15 +148,58 @@ internal fun LoomBodyEntity.fleeFrom(
     return when (val choice = chooseRetreat(here, standing, offered)) {
         is RetreatChoice.Refuse -> {
             stopWalking()
-            IntentOutcome.Rejected(describe(choice.refusal))
+            RetreatAttempt.Refused(choice.refusal)
         }
-        is RetreatChoice.Take ->
-            when (val outcome = movement.route(BodyWalker(this, FLEE_SPEED_MODIFIER), here, choice.target, tick)) {
-                is IntentOutcome.Accepted ->
-                    IntentOutcome.Accepted("retreating to ${namedBlock(choice.target)}, ${outcome.effect}")
-                else -> outcome
-            }
+        is RetreatChoice.Take -> routeAway(threat.uuid, here, choice.target, movement, tick)
     }
+}
+
+/**
+ * Routes the body from [here] to the chosen [target], away from [threat].
+ *
+ * The one place a flight meets [NavigationPolicy], so a retreat is bounded by the reach, the
+ * per-tick search budget and the hazard prices exactly as a walk the mind named is. A
+ * refusal here is [RetreatAttempt.Unrouted] rather than [RetreatAttempt.Refused] because it
+ * is an answer about a *route* rather than about a *threat* - a target past the reach, a
+ * tick whose search budget is spent, an engine that offered nothing - and the policy has
+ * already stopped the body on its way out.
+ */
+private fun LoomBodyEntity.routeAway(
+    threat: UUID,
+    here: BodyLocation,
+    target: BodyLocation,
+    movement: NavigationPolicy,
+    tick: Long,
+): RetreatAttempt =
+    when (val outcome = movement.route(BodyWalker(this, FLEE_SPEED_MODIFIER), here, target, tick)) {
+        is IntentOutcome.Accepted ->
+            RetreatAttempt.Routed(threat, "retreating to ${namedBlock(target)}, ${outcome.effect}")
+        is IntentOutcome.Rejected -> RetreatAttempt.Unrouted(outcome.reason)
+        // Neither can be reached: the body is in hand and the policy answers only these
+        // three. Stated rather than defaulted so a fourth outcome has to be thought about.
+        else -> RetreatAttempt.Unrouted("the body could not be routed away")
+    }
+
+/**
+ * What [this] body's retreat asks of the ground on [tick], against the threat it is already
+ * running from.
+ *
+ * The continuation, and it obeys every rule the first hop does because it *is* the first
+ * hop's code: the threat is looked for again in the body's own world, and a threat that has
+ * gone is refused rather than routed. What decides whether this is called at all - the
+ * cadence, the live route, the ground - is `ActiveRetreats.next`, in the engine-free domain.
+ */
+internal fun LoomBodyEntity.retreatAgainFrom(
+    threat: UUID,
+    movement: NavigationPolicy,
+    tick: Long,
+): RetreatAttempt {
+    val found = livingThreat(threat)
+    if (found == null) {
+        stopWalking()
+        return RetreatAttempt.Refused(RetreatRefusal.ThreatGone)
+    }
+    return fleeFrom(found, movement, tick)
 }
 
 /**
@@ -174,28 +226,14 @@ internal fun LoomBodyEntity.retreatFrom(
     threatOf: (String) -> RefResolution,
     movement: NavigationPolicy,
     tick: Long,
-): IntentOutcome {
+): RetreatAttempt {
     val resolution = threatOf(handle)
     val threat = if (resolution is RefResolution.Bound) livingThreat(resolution.subject) else null
     if (threat == null) {
         stopWalking()
-        return IntentOutcome.Rejected(describe(refusalFor(resolution) ?: RetreatRefusal.ThreatGone))
+        return RetreatAttempt.Refused(refusalFor(resolution) ?: RetreatRefusal.ThreatGone)
     }
     return fleeFrom(threat, movement, tick)
-}
-
-/**
- * The living creature [subject] names in this body's own world, or `null`.
- *
- * Scoped to the body's level on purpose: `ServerLevel.getEntity` answers only for entities
- * that level holds, so a threat in another dimension comes back as an absence rather than as
- * a position in a world the body cannot walk in. A creature the world still holds but has
- * finished with is refused too - a body cannot run from something that is already dead.
- */
-private fun LoomBodyEntity.livingThreat(subject: UUID): LivingEntity? {
-    val here = level() as? ServerLevel ?: return null
-    val found = here.getEntity(subject)
-    return if (found is LivingEntity && found.isAlive) found else null
 }
 
 /**

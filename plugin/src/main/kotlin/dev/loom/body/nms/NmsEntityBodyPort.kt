@@ -11,6 +11,7 @@
  */
 package dev.loom.body.nms
 
+import dev.loom.body.ActiveRetreats
 import dev.loom.body.AgentId
 import dev.loom.body.AgentVitals
 import dev.loom.body.BodyDeparture
@@ -25,6 +26,8 @@ import dev.loom.body.IntentOutcome
 import dev.loom.body.Metabolism
 import dev.loom.body.Mortality
 import dev.loom.body.NavigationPolicy
+import dev.loom.body.RetreatAttempt
+import dev.loom.body.RetreatEnd
 import dev.loom.body.ThreatClock
 import dev.loom.body.ThreatWatch
 import dev.loom.body.describe
@@ -96,6 +99,18 @@ class NmsEntityBodyPort(
      * agent's, and an agent outlives any one body.
      */
     private val threatWatch = ThreatWatch(ServerThreatClock(server, currentTick))
+
+    /**
+     * The flights in progress, one per agent at most.
+     *
+     * Here rather than in the entity for the same reason the reserve is: a dimension transit
+     * replaces a body, and an agent that walked through a portal while running from
+     * something is still running from it. See `ActiveRetreat.kt`.
+     */
+    private val retreats = ActiveRetreats()
+
+    /** The tick's half of a flight: one bounded hop per eligible retreat, and no cognition. */
+    private val retreatDrive = RetreatDrive(journal, retreats, movement)
 
     /**
      * The world Loom keeps loaded, sized so neither a path search nor a perception can
@@ -214,6 +229,9 @@ class NmsEntityBodyPort(
         // What the watch remembered was about threats near a body that is now gone. Kept,
         // it would debounce the first sighting the agent's *next* body makes.
         threatWatch.forget(agentId)
+        // And a flight belongs to the body that was running: there is nothing left to
+        // continue, and a successor body must not inherit somebody else's chase.
+        retreats.forget(agentId)
         journal.record(agentId, BodyEvent.DESPAWNED, "removed from world", vitals = reserve, health = health)
         return true
     }
@@ -239,6 +257,10 @@ class NmsEntityBodyPort(
         // the body is gone before any decision could arrive - and refused anyway, because
         // that ordering is not something a caller of this port can see.
         val spent = intent is Intent.Rest && !metabolism.restore(agentId)
+        // What a flight attempt came to, handed out by the entity because only the ref seam
+        // above can resolve the threat it names, and needed here because an accepted flight
+        // is a state rather than one hop. Null for every other intent.
+        var flight: RetreatAttempt? = null
         val outcome =
             if (spent) {
                 IntentOutcome.Rejected("the energy reserve is spent; this agent has ended")
@@ -249,9 +271,13 @@ class NmsEntityBodyPort(
                 // for carries no request, so it resolves against none and is refused as
                 // stale - the honest answer, since no request of this agent's ever named
                 // the threat it is asking to run from.
-                body.applyIntent(intent, movement, currentTick()) { handle ->
-                    refs.resolve(agentId, requestId.orEmpty(), handle)
-                }
+                body.applyIntent(
+                    intent,
+                    movement,
+                    currentTick(),
+                    { handle -> refs.resolve(agentId, requestId.orEmpty(), handle) },
+                    { attempt -> flight = attempt },
+                )
             }
         journal.recordAction(
             agentId,
@@ -260,6 +286,23 @@ class NmsEntityBodyPort(
             tagOf(intent),
             tagOf(outcome),
         )
+        // A flight is the one intent that outlives the tick that applied it, so an accepted
+        // one becomes a state this port keeps and drives from its own tick. Recorded after
+        // the action it belongs to, so a reader meets the decision before its consequence.
+        flight?.let { attempt ->
+            retreats.attempted(agentId, attempt, currentTick())
+            journal.recordRetreat(agentId, describe(attempt, continued = false), tagOf(attempt, continued = false))
+        }
+        // Anything else the body actually carried out has taken it over, so the flight is
+        // over: an agent has one body and cannot walk somewhere and run away at once.
+        //
+        // Keyed on the acceptance rather than on the intent, because an intent the body
+        // refused did not take anything over - an unsupported `say` would otherwise end a
+        // flight the mind never meant to end, and a refused move leaves the retreat to
+        // re-route at its own cadence, which is the better of the two behaviours.
+        if (flight == null && outcome is IntentOutcome.Accepted && retreats.superseded(agentId)) {
+            journal.recordRetreat(agentId, describe(RetreatEnd.SUPERSEDED), tagOf(RetreatEnd.SUPERSEDED))
+        }
         return outcome
     }
 
@@ -342,6 +385,10 @@ class NmsEntityBodyPort(
                 // states its own from the spawn of the body it arrives in.
                 else -> {
                     actuate(agentId, body, journal)
+                    // Still actuation: a flight the mind already decided on gets its next
+                    // bounded hop when the last one ends, and never a model call. See
+                    // RetreatDrive.kt.
+                    retreatDrive.advance(agentId, body, tick)
                     vitalsWatch.recordChanges(agentId, reserveVitals(metabolism.energyOf(agentId)), bodyVitals(body))
                 }
             }
@@ -456,6 +503,7 @@ class NmsEntityBodyPort(
         // Loom is permadeath, so nothing this agent was told about a threat can ever
         // matter again, and per-agent state must not outlive the agent it is about.
         threatWatch.forget(agentId)
+        retreats.forget(agentId)
         if (mortality.recordDeath(agentId)) {
             journal.record(
                 agentId,

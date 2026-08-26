@@ -223,6 +223,7 @@ private fun bodilessAfter(
         BodyEvent.HEALTH_CHANGED,
         BodyEvent.TRAVELLED,
         BodyEvent.THREAT_SUPPRESSED,
+        BodyEvent.RETREATING,
         BodyEvent.WORLD_LOADED,
         BodyEvent.WORLD_HOLD_FAILED,
         -> state.hasNoBody
@@ -277,6 +278,10 @@ private fun activityAfter(
         // A threat Loom did not report is news about what the *mind* was asked, not about
         // what the body is doing: the agent goes on standing, walking or resting.
         BodyEvent.THREAT_SUPPRESSED,
+        // A flight's own activity is set by the applied record that accepted it, one record
+        // earlier, and every transition after that is about the *state* of the flight
+        // rather than about a new thing the body was told to do. The note says which.
+        BodyEvent.RETREATING,
         -> state.activity
         // World-level, and true of every agent at once rather than of this one.
         BodyEvent.WORLD_LOADED,

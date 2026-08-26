@@ -146,6 +146,20 @@ sealed interface RetreatAttempt {
     data class Refused(
         val refusal: RetreatRefusal,
     ) : RetreatAttempt
+
+    /**
+     * A target was chosen and the routing seam would not take it, for [reason].
+     *
+     * The refusals that are not about the threat: a target past the reach, a tick whose
+     * path-search budget is spent, an engine that offered no route. Kept apart from
+     * [Refused] because those five are answers about a *threat* and these are answers about
+     * a *route*, and it ends the retreat for the same reason they do - the body has already
+     * been stopped, and retrying a bound that refused is how a cornered agent would search
+     * for ever.
+     */
+    data class Unrouted(
+        val reason: String,
+    ) : RetreatAttempt
 }
 
 /**
@@ -165,6 +179,7 @@ fun outcomeOf(attempt: RetreatAttempt): IntentOutcome =
                     "a ground route cannot be searched for mid-air",
             )
         is RetreatAttempt.Refused -> IntentOutcome.Rejected(describe(attempt.refusal))
+        is RetreatAttempt.Unrouted -> IntentOutcome.Rejected(attempt.reason)
     }
 
 /** What an ended retreat says in a record. */
@@ -175,6 +190,53 @@ fun describe(end: RetreatEnd): String =
         RetreatEnd.SUPERSEDED -> "a later intent replaced the retreat"
         RetreatEnd.FAILED -> "the retreat could not be continued"
     }
+
+/**
+ * The countable tag an ended retreat is filed under.
+ *
+ * Beside [describe] rather than in `EventTag.kt` because the two answer the same question
+ * for the same reader - what a run can count, and what a person reads - and an ending that
+ * gained a tag without a sentence, or the reverse, is how a transition becomes uncountable.
+ */
+fun tagOf(end: RetreatEnd): String =
+    when (end) {
+        RetreatEnd.THREAT_GONE -> EventTag.RETREAT_THREAT_GONE
+        RetreatEnd.SAFE -> EventTag.RETREAT_SAFE
+        RetreatEnd.SUPERSEDED -> EventTag.RETREAT_SUPERSEDED
+        RetreatEnd.FAILED -> EventTag.RETREAT_FAILED
+    }
+
+/**
+ * The countable tag one attempt is filed under, given whether it [continued] a retreat.
+ *
+ * Starting and continuing are the same three engine answers and different facts about the
+ * run: a run whose flights are all first hops never chained, and one that is all
+ * continuations is being hunted. Both are the same event, so only the tag separates them.
+ */
+fun tagOf(
+    attempt: RetreatAttempt,
+    continued: Boolean,
+): String =
+    when (attempt) {
+        is RetreatAttempt.Routed -> if (continued) EventTag.RETREAT_CONTINUED else EventTag.RETREAT_STARTED
+        is RetreatAttempt.Grounding -> EventTag.RETREAT_PENDING_GROUND
+        is RetreatAttempt.Refused -> EventTag.RETREAT_FAILED
+        is RetreatAttempt.Unrouted -> EventTag.RETREAT_FAILED
+    }
+
+/** What one attempt says in a record, given whether it [continued] a retreat. */
+fun describe(
+    attempt: RetreatAttempt,
+    continued: Boolean,
+): String {
+    val verb = if (continued) "still running" else "running"
+    return when (attempt) {
+        is RetreatAttempt.Routed -> "$verb: ${attempt.effect}"
+        is RetreatAttempt.Grounding -> "$verb as soon as it is back on the ground"
+        is RetreatAttempt.Refused -> "could not run: ${describe(attempt.refusal)}"
+        is RetreatAttempt.Unrouted -> "could not run: ${attempt.reason}"
+    }
+}
 
 /**
  * The active retreats, one per agent at most.
@@ -211,22 +273,26 @@ class ActiveRetreats {
         agentId: AgentId,
         attempt: RetreatAttempt,
         tick: Long,
-    ): Boolean =
+    ): Boolean {
+        val threat = threatKept(attempt)
+        if (threat == null) {
+            active.remove(agentId)
+            return false
+        }
+        active[agentId] = Retreat(threat, tick)
+        return true
+    }
+
+    /** What [attempt] leaves a retreat against, or `null` if it leaves none. */
+    private fun threatKept(attempt: RetreatAttempt): UUID? =
         when (attempt) {
-            is RetreatAttempt.Routed -> {
-                active[agentId] = Retreat(attempt.threat, tick)
-                true
-            }
-
-            is RetreatAttempt.Grounding -> {
-                active[agentId] = Retreat(attempt.threat, tick)
-                true
-            }
-
-            is RetreatAttempt.Refused -> {
-                active.remove(agentId)
-                false
-            }
+            is RetreatAttempt.Routed -> attempt.threat
+            is RetreatAttempt.Grounding -> attempt.threat
+            // Both of these have already stopped the body, and both are answers rather than
+            // conditions: retrying either would be a search per cadence against ground that
+            // has said no. See RetreatEnd.FAILED.
+            is RetreatAttempt.Refused -> null
+            is RetreatAttempt.Unrouted -> null
         }
 
     /**

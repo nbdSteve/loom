@@ -43,7 +43,9 @@ import dev.loom.body.BodyLocation
 import dev.loom.body.IntentOutcome
 import dev.loom.body.NavigationPolicy
 import dev.loom.body.RefResolution
+import dev.loom.body.RetreatAttempt
 import dev.loom.body.hasTravelled
+import dev.loom.body.outcomeOf
 import dev.loom.contract.Intent
 import net.minecraft.network.chat.Component
 import net.minecraft.server.MinecraftServer
@@ -339,6 +341,7 @@ class LoomBodyEntity(
         movement: NavigationPolicy,
         tick: Long,
         threatOf: (String) -> RefResolution,
+        onRetreat: (RetreatAttempt) -> Unit,
     ): IntentOutcome =
         when (intent) {
             is Intent.MoveTo -> {
@@ -366,7 +369,16 @@ class LoomBodyEntity(
             // resolved through the port's ref seam, which is what [threatOf] carries in:
             // the body must not be able to turn a handle into a creature by itself, or a
             // stale name would quietly act on whatever holds it now.
-            is Intent.Flee -> retreatFrom(intent.from, threatOf, movement, tick)
+            //
+            // It is also the one intent that outlives the tick that applied it, so the
+            // attempt itself is handed out through [onRetreat] rather than only its
+            // outcome: an accepted flight becomes a state the port keeps, and the
+            // resolution happens here once because a ref means nothing outside its request.
+            is Intent.Flee -> {
+                val attempt = retreatFrom(intent.from, threatOf, movement, tick)
+                onRetreat(attempt)
+                outcomeOf(attempt)
+            }
         }
 
     /**

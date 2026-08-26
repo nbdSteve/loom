@@ -122,6 +122,37 @@ object EventTag {
      * `standing by` about an agent that has nothing to stand with.
      */
     const val BODY_TAKEN: String = "bodyTaken"
+
+    /** A flight was accepted and the body is walking the first hop of it. */
+    const val RETREAT_STARTED: String = "retreatStarted"
+
+    /** A route ended with the threat still there, and another hop was routed. */
+    const val RETREAT_CONTINUED: String = "retreatContinued"
+
+    /**
+     * The flight is held, waiting for the body to be back on the ground.
+     *
+     * Not a refusal: a ground navigator will not search mid-air, and a body being hit is
+     * mid-air. Counted apart from the failures because it resolves itself.
+     */
+    const val RETREAT_PENDING_GROUND: String = "retreatPendingGround"
+
+    /** The agent got beyond what it can perceive of the threat. It ran away. */
+    const val RETREAT_SAFE: String = "retreatSafe"
+
+    /** The threat died, despawned, or left the world. The running was not what ended it. */
+    const val RETREAT_THREAT_GONE: String = "retreatThreatGone"
+
+    /** A later intent that was not a flight took the body over. */
+    const val RETREAT_SUPERSEDED: String = "retreatSuperseded"
+
+    /**
+     * The flight ended with the agent still in range of the threat.
+     *
+     * The one retreat outcome that is a failure rather than a resolution, and the count
+     * that says whether a run's deaths were agents that could not get away.
+     */
+    const val RETREAT_FAILED: String = "retreatFailed"
 }
 
 /** Names which event prompted cognition. */

@@ -88,6 +88,7 @@ class ObserverView(
             BodyEvent.TRAVELLED -> Note("crossed into another dimension", ObserverLevel.CONCERN)
             BodyEvent.CONVERTED -> convertedNote(record.outcome)
             BodyEvent.THREAT_SUPPRESSED -> suppressedThreatNote(record.outcome)
+            BodyEvent.RETREATING -> retreatNote(record.outcome)
             BodyEvent.WORLD_HOLD_FAILED -> Note(HOLD_FAILURE_CAVEAT, ObserverLevel.ALARM)
             // Every tick for a walking agent: the gauge and the activity already say it.
             BodyEvent.MOVED -> null
@@ -126,25 +127,8 @@ class ObserverView(
             BodyEvent.WORLD_LOADED,
             BodyEvent.WORLD_HOLD_FAILED,
             BodyEvent.THREAT_SUPPRESSED,
+            BodyEvent.RETREATING,
             -> false
-        }
-
-    /**
-     * What an operator is told when a threat did not reach the agent's mind.
-     *
-     * The caveat on an agent that appears to be ignoring something hunting it: without
-     * it, a watcher sees a zombie walk up to a standing agent and reads a decision that
-     * was never made. Read from the outcome tag rather than the record's prose, which
-     * this package may not look at - and the nightly ceiling is an alarm rather than a
-     * concern, because there the run's own budget has started shaping its findings.
-     */
-    private fun suppressedThreatNote(outcome: String?): Note =
-        when (outcome) {
-            EventTag.THREAT_OVER_NIGHTLY_CAP ->
-                Note("a threat is in view and tonight's threat budget is spent", ObserverLevel.ALARM)
-            EventTag.THREAT_UNCHANGED ->
-                Note("a threat is in view, unchanged since it was reported", ObserverLevel.CONCERN)
-            else -> Note("a threat is in view, reported too recently to ask again", ObserverLevel.CONCERN)
         }
 
     private fun decidedNote(record: BodyEventRecord): Note {
@@ -287,6 +271,49 @@ class ObserverView(
                 Note("a conversion took its body. It is alive with nothing to act through.", ObserverLevel.ALARM)
             } else {
                 Note("something tried to turn it into another creature", ObserverLevel.CONCERN)
+            }
+
+        /**
+         * What an operator is told when a threat did not reach the agent's mind.
+         *
+         * The caveat on an agent that appears to be ignoring something hunting it: without
+         * it, a watcher sees a zombie walk up to a standing agent and reads a decision that
+         * was never made. Read from the outcome tag rather than the record's prose, which
+         * this package may not look at - and the nightly ceiling is an alarm rather than a
+         * concern, because there the run's own budget has started shaping its findings.
+         */
+        fun suppressedThreatNote(outcome: String?): Note =
+            when (outcome) {
+                EventTag.THREAT_OVER_NIGHTLY_CAP ->
+                    Note("a threat is in view and tonight's threat budget is spent", ObserverLevel.ALARM)
+                EventTag.THREAT_UNCHANGED ->
+                    Note("a threat is in view, unchanged since it was reported", ObserverLevel.CONCERN)
+                else -> Note("a threat is in view, reported too recently to ask again", ObserverLevel.CONCERN)
+            }
+
+        /**
+         * What an operator is told about a change in an agent's flight.
+         *
+         * Read from the countable tag rather than from the detail, like every other event
+         * whose one name carries opposite facts: getting away and being left standing in
+         * range are the two halves of what a survival run is measuring, and they are the
+         * same record apart from this tag. A flight in progress is an alarm because the
+         * agent is being hunted; the two resolutions are not.
+         */
+        fun retreatNote(outcome: String?): Note =
+            when (outcome) {
+                EventTag.RETREAT_STARTED -> Note("is running from a threat", ObserverLevel.ALARM)
+                EventTag.RETREAT_CONTINUED -> Note("is still running from a threat", ObserverLevel.ALARM)
+                EventTag.RETREAT_PENDING_GROUND ->
+                    Note("cannot run until it is back on the ground", ObserverLevel.ALARM)
+                EventTag.RETREAT_SAFE -> Note("got away from the threat", ObserverLevel.CALM)
+                EventTag.RETREAT_THREAT_GONE -> Note("the threat it was running from is gone", ObserverLevel.CALM)
+                EventTag.RETREAT_SUPERSEDED ->
+                    Note("stopped running: a later decision took over", ObserverLevel.CONCERN)
+                // RETREAT_FAILED, and anything a later version adds without saying so here:
+                // the agent is still in range of something hunting it and has been left
+                // standing, which is the reading an unrecognised tag must not be softer than.
+                else -> Note("could not run from a threat, and is still in range of it", ObserverLevel.ALARM)
             }
     }
 }

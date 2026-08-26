@@ -162,13 +162,46 @@ class ActiveRetreatTest {
         // retry, and the body has already been stopped by the time one is answered. A
         // retreat that stayed active would be an endless search against ground that has
         // already said no.
-        for (refusal in everyRefusal) {
+        for (attempt in everyFailure) {
             val retreats = retreating()
 
-            assertFalse(retreats.attempted(agent, RetreatAttempt.Refused(refusal), tick = 40), "$refusal")
+            assertFalse(retreats.attempted(agent, attempt, tick = 40), "$attempt")
 
-            assertNull(retreats.threatOf(agent), "$refusal")
-            assertEquals(RetreatStep.Hold, retreats.stepAt(500), "$refusal")
+            assertNull(retreats.threatOf(agent), "$attempt")
+            assertEquals(RetreatStep.Hold, retreats.stepAt(500), "$attempt")
+        }
+    }
+
+    @Test
+    fun `a route the movement policy would not take is a failure and not a threat refusal`() {
+        // A target past the reach and a tick whose search budget is spent are answers about
+        // a *route*; the five refusals are answers about a *threat*. Both end the retreat,
+        // and both are already-stopped bodies, but a run that could not tell them apart
+        // could not say whether its agents were cornered or merely over budget.
+        val overBudget = RetreatAttempt.Unrouted("the tick has spent its path search budget")
+
+        assertEquals(IntentOutcome.Rejected(overBudget.reason), outcomeOf(overBudget))
+        assertEquals(EventTag.RETREAT_FAILED, tagOf(overBudget, continued = true))
+        assertFalse(retreating().attempted(agent, overBudget, tick = 40))
+    }
+
+    @Test
+    fun `every transition is countable, and starting is countable apart from continuing`() {
+        // The tag is what a run counts; the sentence is what a person reads. An ending that
+        // gained one without the other would be a transition nothing could total up.
+        val tags = RetreatEnd.entries.map(::tagOf)
+
+        assertEquals(tags.size, tags.distinct().size, "two endings must never count as one")
+        assertTrue(tags.none { it.isBlank() })
+        val routed = RetreatAttempt.Routed(zombie, "retreating to 1,2,3")
+        assertEquals(EventTag.RETREAT_STARTED, tagOf(routed, continued = false))
+        assertEquals(EventTag.RETREAT_CONTINUED, tagOf(routed, continued = true))
+        // Waiting for the ground is its own count, because it is the one transition that
+        // resolves itself rather than being a failure or a resolution.
+        assertEquals(EventTag.RETREAT_PENDING_GROUND, tagOf(RetreatAttempt.Grounding(zombie), continued = false))
+        for (attempt in everyFailure) {
+            assertEquals(EventTag.RETREAT_FAILED, tagOf(attempt, continued = false), "$attempt")
+            assertTrue(describe(attempt, continued = false).isNotBlank(), "$attempt")
         }
     }
 
@@ -210,4 +243,9 @@ class ActiveRetreatTest {
             RetreatRefusal.NoRetreat,
             RetreatRefusal.NoMeaningfulRetreat,
         )
+
+    /** Every attempt that ends a retreat: the five about a threat, and one about a route. */
+    private val everyFailure: List<RetreatAttempt> =
+        everyRefusal.map { RetreatAttempt.Refused(it) } +
+            RetreatAttempt.Unrouted("the engine offered no route to 1,2,3")
 }
