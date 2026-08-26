@@ -72,6 +72,102 @@ fun retreatCornerBlocks(
 }
 
 /**
+ * How many times the ground is asked for somewhere to retreat to, at most.
+ *
+ * One answer is not enough, and an in-world run proved it: the vanilla search picks the
+ * best of ten random blocks in a cone away from the threat, scored for *standability*
+ * rather than for distance, so it is free to answer with the body's own doorstep - it
+ * offered a spot 0.71 blocks away while a zombie closed from seven, and the whole
+ * debounce window was spent on a two-node route. Asking a few times and keeping the best
+ * answer is what turns that from a coin flip into a policy.
+ *
+ * Small, constant, and cheap on purpose. `LandRandomPos.getPosAway` costs block probes,
+ * not path searches - it scores candidates with `getWalkTargetValue` and a
+ * `isStableDestination` block test and never asks the navigator for a route - so sampling
+ * does not touch the per-tick search budget. Only the one route the choice earns pays a
+ * token, exactly as a single-candidate flee did.
+ */
+const val RETREAT_SEARCH_ATTEMPTS: Int = 4
+
+/**
+ * How far a retreat has to actually go to be worth taking, in blocks.
+ *
+ * A retreat is granted once per [THREAT_DEBOUNCE_TICKS] and nothing retries inside that
+ * window, so a route that finishes in two nodes leaves the body standing still for the
+ * rest of it with something hunting it - which is the shape of the death this bound
+ * exists to prevent. Well short of [PATH_REQUEST_REACH_BLOCKS] because the search box is
+ * itself smaller than the reach and a bound nothing can satisfy is a bound that only
+ * refuses.
+ */
+const val MEANINGFUL_RETREAT_BLOCKS: Double = 3.0
+
+/**
+ * How much further from the threat a retreat has to end up, in blocks.
+ *
+ * Distance covered is not the same fact as distance gained: the vanilla search offers
+ * somewhere inside a 90-degree cone away from the threat, so a candidate at the edge of
+ * that cone can be a long walk that ends barely further off than it started. This is the
+ * half of the policy that says a retreat is *away*, and it is deliberately less than
+ * [MEANINGFUL_RETREAT_BLOCKS]: a step that is partly sideways because the ground straight
+ * away is blocked is still a step worth taking.
+ */
+const val MEANINGFUL_SEPARATION_BLOCKS: Double = 2.0
+
+/**
+ * Which of the offered spots to retreat to, or why none of them will do.
+ *
+ * A separate type rather than a nullable target because the two refusals are two
+ * different facts about a run - see [RetreatRefusal.NoRetreat] and
+ * [RetreatRefusal.NoMeaningfulRetreat] - and a `null` would collapse them.
+ */
+sealed interface RetreatChoice {
+    /** Run to [target]: it is far enough, and further from the threat than here. */
+    data class Take(val target: BodyLocation) : RetreatChoice
+
+    /** Do not run: [refusal] says which bound refused, in the words the log carries. */
+    data class Refuse(val refusal: RetreatRefusal) : RetreatChoice
+}
+
+/**
+ * Picks where a body at [from] should run to, given what the ground [offered] and where
+ * the [threat] is standing.
+ *
+ * Three bounds, all measured with [blocksApart] so height counts in full the way the
+ * reach does. A candidate has to be at least [MEANINGFUL_RETREAT_BLOCKS] away, has to put
+ * at least [MEANINGFUL_SEPARATION_BLOCKS] more between the body and the threat than it has
+ * now, and has to sit inside [PATH_REQUEST_REACH_BLOCKS] - the last because the chosen
+ * target is routed to through [NavigationPolicy] like any other, and proposing something
+ * that bound then refuses would spend a search token on a body left standing.
+ *
+ * Among the survivors the furthest from the threat wins, and ties keep the order the
+ * ground offered them (`maxByOrNull` returns the first maximum), so the same offers always
+ * yield the same retreat and a run can be replayed.
+ */
+fun chooseRetreat(
+    from: BodyLocation,
+    threat: BodyLocation,
+    offered: List<BodyLocation>,
+): RetreatChoice {
+    if (offered.isEmpty()) {
+        return RetreatChoice.Refuse(RetreatRefusal.NoRetreat)
+    }
+    val separation = blocksApart(from, threat)
+    val worthwhile =
+        offered.filter { spot ->
+            val step = blocksApart(from, spot)
+            step >= MEANINGFUL_RETREAT_BLOCKS &&
+                step <= PATH_REQUEST_REACH_BLOCKS &&
+                blocksApart(spot, threat) - separation >= MEANINGFUL_SEPARATION_BLOCKS
+        }
+    val chosen = worthwhile.maxByOrNull { blocksApart(it, threat) }
+    return if (chosen == null) {
+        RetreatChoice.Refuse(RetreatRefusal.NoMeaningfulRetreat)
+    } else {
+        RetreatChoice.Take(chosen)
+    }
+}
+
+/**
  * Why a body was not sent running from something.
  *
  * Each variant is a distinct fact about *what went wrong*, and they are kept apart
@@ -105,6 +201,19 @@ sealed interface RetreatRefusal {
 
     /** The ground offered nowhere to retreat to within the search bounds. */
     data object NoRetreat : RetreatRefusal
+
+    /**
+     * The ground offered somewhere and none of it was worth walking to.
+     *
+     * Kept apart from [NoRetreat] because they say opposite things about the world: that
+     * one is a body with nowhere to stand - walled in, over water, at the edge of what the
+     * search may look at - and this one is a body with plenty of room whose offers were all
+     * on its own doorstep or no further from the threat than it already was. A run that
+     * could not tell them apart could not say whether its agents died cornered or died
+     * taking retreats that gained nothing, which is precisely the failure this refusal was
+     * added for.
+     */
+    data object NoMeaningfulRetreat : RetreatRefusal
 }
 
 /**
@@ -130,4 +239,7 @@ fun describe(refusal: RetreatRefusal): String =
         RetreatRefusal.NoRetreat ->
             "nowhere to retreat to within " +
                 "$RETREAT_SEARCH_HORIZONTAL_BLOCKS blocks either side and $RETREAT_SEARCH_VERTICAL_BLOCKS up or down"
+        RetreatRefusal.NoMeaningfulRetreat ->
+            "nothing worth retreating to in $RETREAT_SEARCH_ATTEMPTS look(s): none was " +
+                "$MEANINGFUL_RETREAT_BLOCKS blocks off and $MEANINGFUL_SEPARATION_BLOCKS blocks further from the threat"
     }

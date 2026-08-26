@@ -339,7 +339,13 @@ class ThreatWatch(
         last: ThreatMemory?,
         fresh: ThreatMemory,
     ): Examination {
-        val pivotal = fresh.visible && fresh.reachable && fresh.insidePivotal
+        // Exactly the conjunction `dev.loom.mind`'s `importanceOf` prices as pivotal, and
+        // for the same reason it leaves `reachable` out: the engine refuses a route to a
+        // perfectly reachable threat whenever the body is off the ground, so a body being
+        // hit would be charged for the cheap tier while in the worst danger it will ever
+        // be in. The two conjunctions have to stay the same or the budget stops counting
+        // what it pays for.
+        val pivotal = fresh.visible && fresh.insidePivotal
         return when {
             // A null `last` never matches, so a first sight always passes here.
             last?.copy(firedTick = fresh.firedTick) == fresh ->

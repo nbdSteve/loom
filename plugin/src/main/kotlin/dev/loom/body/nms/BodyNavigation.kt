@@ -26,13 +26,16 @@ import dev.loom.body.FLEE_SPEED_MODIFIER
 import dev.loom.body.IntentOutcome
 import dev.loom.body.NavigationPolicy
 import dev.loom.body.PATH_REQUEST_ACCURACY_BLOCKS
+import dev.loom.body.RETREAT_SEARCH_ATTEMPTS
 import dev.loom.body.RETREAT_SEARCH_HORIZONTAL_BLOCKS
 import dev.loom.body.RETREAT_SEARCH_VERTICAL_BLOCKS
 import dev.loom.body.RefResolution
+import dev.loom.body.RetreatChoice
 import dev.loom.body.RetreatRefusal
 import dev.loom.body.WALK_SPEED_MODIFIER
 import dev.loom.body.Walker
 import dev.loom.body.blocksApart
+import dev.loom.body.chooseRetreat
 import dev.loom.body.describe
 import dev.loom.body.refusalFor
 import net.minecraft.core.BlockPos
@@ -88,21 +91,29 @@ internal fun LoomBodyEntity.walkToward(
  * Sets [this] body running from [threat] if [movement] allows it on [tick], and says what
  * happened either way.
  *
- * Two engine calls and no policy. `LandRandomPos.getPosAway` is the vanilla retreat search -
- * the same one `AvoidEntityGoal` uses - and it answers with somewhere the body can *stand*,
- * near itself and on the far side from [threat], or with nothing at all. Whatever it offers
- * is then routed to through [NavigationPolicy] exactly like a target the mind named, so a
+ * Engine calls and no policy. `LandRandomPos.getPosAway` is the vanilla retreat search - the
+ * same one `AvoidEntityGoal` uses - and it answers with somewhere the body can *stand*, near
+ * itself and in a cone away from [threat], or with nothing at all. Which of its answers is
+ * worth walking to is [chooseRetreat]'s, in the engine-free domain; whatever that picks is
+ * then routed to through [NavigationPolicy] exactly like a target the mind named, so a
  * retreat inherits the reach, the per-tick search budget, the node budget and the hazard
  * prices rather than getting a private path of its own. Loom picks the direction; the engine
  * picks the ground and the way there.
  *
+ * IT IS ASKED [RETREAT_SEARCH_ATTEMPTS] TIMES, AND THAT IS NOT A SEARCH BUDGET IT SPENDS.
+ * The search scores random *blocks* for standability and never asks the navigator for a
+ * route, so the samples cost block probes; only the one target the choice earns is routed
+ * to, so a flight still spends exactly one token of the per-tick path budget. Asking once
+ * was what an in-world run died of: the single answer was 0.71 blocks away, and nothing
+ * inside the debounce window retried.
+ *
  * The one thing that differs from an ordinary walk is the pace: a retreat is walked at
  * [FLEE_SPEED_MODIFIER] rather than [WALK_SPEED_MODIFIER], which is the whole of "running".
  *
- * Nowhere to go is a refusal in its own right, and it stops the body: the search failing
- * means the ground offered nothing within its bounds, so a body left walking its previous
- * route would be walking it under a flee the log recorded as refused. Every other refusal
- * comes back out of [NavigationPolicy.route], which stops the body for the same reason.
+ * Either refusal stops the body, and for the same reason [NavigationPolicy.route] does: a
+ * body left walking its previous route would be walking it under a flee the log recorded as
+ * refused. Which refusal it was is a fact about the ground worth keeping - see
+ * [RetreatRefusal.NoRetreat] against [RetreatRefusal.NoMeaningfulRetreat].
  *
  * The retreat target is named in the accepted detail because it is the one fact about a
  * flight nothing else records: the threat is in the intent, the route is in the outcome, and
@@ -114,21 +125,28 @@ internal fun LoomBodyEntity.fleeFrom(
     tick: Long,
 ): IntentOutcome {
     val here = whereItIs()
-    val away =
-        LandRandomPos.getPosAway(
-            this,
-            RETREAT_SEARCH_HORIZONTAL_BLOCKS,
-            RETREAT_SEARCH_VERTICAL_BLOCKS,
-            threat.position(),
-        )
-    if (away == null) {
-        stopWalking()
-        return IntentOutcome.Rejected(describe(RetreatRefusal.NoRetreat))
-    }
-    val target = BodyLocation(here.world, away.x, away.y, away.z)
-    return when (val outcome = movement.route(BodyWalker(this, FLEE_SPEED_MODIFIER), here, target, tick)) {
-        is IntentOutcome.Accepted -> IntentOutcome.Accepted("retreating to ${namedBlock(target)}, ${outcome.effect}")
-        else -> outcome
+    val threatAt = threat.position()
+    val offered =
+        (1..RETREAT_SEARCH_ATTEMPTS).mapNotNull {
+            LandRandomPos.getPosAway(
+                this,
+                RETREAT_SEARCH_HORIZONTAL_BLOCKS,
+                RETREAT_SEARCH_VERTICAL_BLOCKS,
+                threatAt,
+            )?.let { away -> BodyLocation(here.world, away.x, away.y, away.z) }
+        }
+    val standing = BodyLocation(here.world, threatAt.x, threatAt.y, threatAt.z)
+    return when (val choice = chooseRetreat(here, standing, offered)) {
+        is RetreatChoice.Refuse -> {
+            stopWalking()
+            IntentOutcome.Rejected(describe(choice.refusal))
+        }
+        is RetreatChoice.Take ->
+            when (val outcome = movement.route(BodyWalker(this, FLEE_SPEED_MODIFIER), here, choice.target, tick)) {
+                is IntentOutcome.Accepted ->
+                    IntentOutcome.Accepted("retreating to ${namedBlock(choice.target)}, ${outcome.effect}")
+                else -> outcome
+            }
     }
 }
 

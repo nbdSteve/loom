@@ -7,6 +7,8 @@
  */
 package dev.loom.mind
 
+import dev.loom.body.PIVOTAL_THREAT_DISTANCE_BLOCKS
+import dev.loom.contract.Bearing
 import dev.loom.contract.DecisionImportance
 import dev.loom.contract.Trigger
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -53,6 +55,56 @@ class ImportanceTest {
         for (trigger in everyTrigger.filterNot { it is Trigger.Damaged }) {
             assertNotEquals(DecisionImportance.PIVOTAL, importanceOf(trigger), "trigger $trigger")
         }
+    }
+
+    @Test
+    @DisplayName("a close threat in view is pivotal even when nothing can route to it")
+    fun anUnreachableThreatInViewIsStillPivotal() {
+        // The live regression, priced. A zombie two blocks away in the open was tiered
+        // notable because the engine refused a route - which it does whenever the body is
+        // off the ground, and a body being hit is off the ground. The cheapest tier for the
+        // most dangerous moment of a permadeath run is the one thing this must never do.
+        val onTopOfTheAgent =
+            Trigger.ThreatSighted(
+                threat = "entity.minecraft.zombie",
+                ref = "e9",
+                distance = 2.0,
+                direction = Bearing.NORTH,
+                visible = true,
+                reachable = false,
+            )
+
+        assertEquals(DecisionImportance.PIVOTAL, importanceOf(onTopOfTheAgent))
+        // And reachability is still carried: the mind reads it as evidence, this side just
+        // does not price on it.
+        assertEquals(
+            importanceOf(onTopOfTheAgent),
+            importanceOf(onTopOfTheAgent.copy(reachable = true)),
+            "a route found or not found must not move the tier",
+        )
+    }
+
+    @Test
+    @DisplayName("a threat out of view or out of range is notable rather than pivotal")
+    fun aDistantOrHiddenThreatIsNotable() {
+        val close =
+            Trigger.ThreatSighted(
+                threat = "entity.minecraft.zombie",
+                ref = "e1",
+                distance = PIVOTAL_THREAT_DISTANCE_BLOCKS - 1.0,
+                direction = Bearing.NORTH,
+                visible = true,
+                reachable = true,
+            )
+
+        assertEquals(DecisionImportance.PIVOTAL, importanceOf(close))
+        // Both remaining facts still bound the frontier tier on their own: something behind
+        // a wall and something across the perception radius are each survivable.
+        assertEquals(DecisionImportance.NOTABLE, importanceOf(close.copy(visible = false)))
+        assertEquals(
+            DecisionImportance.NOTABLE,
+            importanceOf(close.copy(distance = PIVOTAL_THREAT_DISTANCE_BLOCKS + 1.0)),
+        )
     }
 
     @Test

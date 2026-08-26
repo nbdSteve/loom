@@ -195,7 +195,7 @@ class ThreatWatchTest {
         assertEquals(
             DecisionImportance.PIVOTAL,
             importanceOf(sighted),
-            "a visible, reachable threat inside the threshold is what the frontier tier is for",
+            "a visible threat inside the threshold is what the frontier tier is for",
         )
     }
 
@@ -231,6 +231,46 @@ class ThreatWatchTest {
         val outcome = watch.consider(ada, listOf(zombie(subject)), { !walled })
 
         assertEquals(true, assertNotNull(outcome.sighted).reachable)
+    }
+
+    @Test
+    fun aCloseVisibleThreatWithNoRouteIsStillPivotalAndStillPaidFor() {
+        // The live regression, from the budget's side. The engine answers a perfectly
+        // reachable target with no route whenever the body is off the ground, which is
+        // exactly what a body being hit is - so an unreachable zombie two blocks away in
+        // the open is the most dangerous moment an agent will have. It has to be tiered
+        // pivotal *and* charged for: if this watch counted a different conjunction from the
+        // one `importanceOf` prices, the nightly ceiling would stop bounding what Loom
+        // actually spends.
+        val clock = FakeClock()
+        val watch = ThreatWatch(clock)
+        val before = watch.pivotalCallsRemaining()
+
+        val outcome = watch.consider(ada, listOf(zombie(distance = 2.0, visible = true)), { false })
+
+        val sighted = assertNotNull(outcome.sighted)
+        assertEquals(false, sighted.reachable, "the failed route is still carried, as evidence for the mind")
+        assertEquals(DecisionImportance.PIVOTAL, importanceOf(sighted))
+        assertEquals(before - 1, watch.pivotalCallsRemaining(), "and it is paid for out of the night's budget")
+    }
+
+    @Test
+    fun aNightOfCloseUnreachableThreatsIsCappedLikeAnyOther() {
+        // The other half of the same rule: pricing an unreachable close threat as pivotal
+        // must not open a way past the ceiling either.
+        val clock = FakeClock()
+        val watch = ThreatWatch(clock)
+        repeat(MAX_PIVOTAL_THREAT_CALLS_PER_NIGHT) {
+            clock.tick += 1
+            watch.consider(ada, listOf(zombie(distance = 2.0)), { false })
+        }
+
+        clock.tick += 1
+        val over = watch.consider(ada, listOf(zombie(distance = 2.0)), { false })
+
+        assertEquals(0, watch.pivotalCallsRemaining())
+        assertNull(over.sighted, "the ceiling holds whether or not the engine found a route")
+        assertEquals(listOf(ThreatSuppressionReason.OVER_NIGHTLY_CAP), over.suppressed.map { it.reason })
     }
 
     @Test
