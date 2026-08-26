@@ -129,6 +129,9 @@ private class SurvivingBodies(
         )
     }
 
+    /** Nothing is ever in view: a fake that saw threats would submit cognition nobody asked for. */
+    override fun senseThreat(agentId: AgentId): Perception? = null
+
     override fun tick(tick: Long) {
         this.tick = tick
         for (agent in metabolism.spendUpTo(tick, bodies.toSet())) {

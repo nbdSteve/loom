@@ -50,6 +50,9 @@ class BodyCommandTest {
                 trigger: Trigger,
             ): Perception? = fail("a refused agent id must never reach the port")
 
+            /** Nothing is ever in view: a fake that saw threats would submit cognition nobody asked for. */
+            override fun senseThreat(agentId: AgentId): Perception? = null
+
             override fun tick(tick: Long) = fail("a refused agent id must never reach the port")
 
             override fun liveBodies(): Set<AgentId> = fail("a refused agent id must never reach the port")
@@ -214,6 +217,9 @@ class BodyCommandTest {
                     surroundingsOmitted = 0,
                 )
             }
+
+        /** Nothing is ever in view: a fake that saw threats would submit cognition nobody asked for. */
+        override fun senseThreat(agentId: AgentId): Perception? = null
 
         override fun tick(tick: Long) = fail("the driver command does not tick")
 

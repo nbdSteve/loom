@@ -14,6 +14,7 @@ import dev.loom.body.BodyPort
 import dev.loom.body.FileBodyEventLog
 import dev.loom.body.nms.NmsEntityBodyPort
 import dev.loom.body.nms.bodyConversionSeam
+import dev.loom.body.nms.despawnAll
 import dev.loom.mind.AppliedDecision
 import dev.loom.mind.AsyncCognitionBridge
 import dev.loom.mind.AutonomousDriver
@@ -21,6 +22,8 @@ import dev.loom.mind.CognitionSettings
 import dev.loom.mind.DecisionJournal
 import dev.loom.mind.EmbodiedCognition
 import dev.loom.mind.GoalReviewSchedule
+import dev.loom.mind.THREAT_SCAN_CADENCE
+import dev.loom.mind.ThreatDriver
 import dev.loom.mind.tcp.TcpCognitionTransport
 import dev.loom.observe.Observatory
 import dev.loom.observe.ObservedEventLog
@@ -57,6 +60,7 @@ class LoomPlugin : JavaPlugin() {
     private var bridge: AsyncCognitionBridge? = null
     private var transport: TcpCognitionTransport? = null
     private var autonomy: BukkitTask? = null
+    private var vigilance: BukkitTask? = null
     private var observatory: Observatory? = null
     private var display: BukkitTask? = null
 
@@ -136,6 +140,11 @@ class LoomPlugin : JavaPlugin() {
         // after despawnAll would find no agents at all.
         autonomy?.cancel()
         autonomy = null
+
+        // Same reason, same order: a scan after the bridge closed would look around a body
+        // only to fail the request it earned, and record a suppression for nothing.
+        vigilance?.cancel()
+        vigilance = null
 
         // The display goes down before the bodies do. It is only a consumer of the record,
         // so nothing depends on the order for correctness - but a boss bar left standing
@@ -253,6 +262,15 @@ class LoomPlugin : JavaPlugin() {
         val period = ticks(schedule.slice)
         autonomy = server.scheduler.runTaskTimer(this, Runnable { driver.sweep() }, period, period)
         logger.info("Loom autonomy running: each agent reviews its goals every ${schedule.cadence}")
+
+        // A separate timer, and a much faster one: a goal review is the routine event and a
+        // threat coming into view is the urgent one, so they cannot share a cadence. Its
+        // period is the coordinator's own constant, in ticks - the one conversion an
+        // engine-free cadence cannot do for itself.
+        val vigil = ThreatDriver(bodies, mind)
+        val scanPeriod = ticks(THREAT_SCAN_CADENCE)
+        vigilance = server.scheduler.runTaskTimer(this, Runnable { vigil.sweep() }, scanPeriod, scanPeriod)
+        logger.info("Loom threat watch running: each agent looks for hostiles every $THREAT_SCAN_CADENCE")
     }
 
     /** [duration] as a whole number of server ticks, never rounded down to zero. */

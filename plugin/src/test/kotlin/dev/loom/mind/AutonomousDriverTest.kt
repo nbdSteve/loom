@@ -73,6 +73,9 @@ private class FakeBodies(
         }
     }
 
+    /** Nothing is ever in view: a fake that saw threats would submit cognition nobody asked for. */
+    override fun senseThreat(agentId: AgentId): Perception? = null
+
     override fun tick(tick: Long) = fail("the autonomous driver must never touch the per-tick path")
 
     override fun liveBodies(): Set<AgentId> = living

@@ -91,6 +91,9 @@ private class RecordingBody(
             record(agentId, BodyEvent.PERCEIVED, "${it.surroundings.size} observation(s)", it.requestId)
         }
 
+    /** Nothing is ever in view: a fake that saw threats would submit cognition nobody asked for. */
+    override fun senseThreat(agentId: AgentId): Perception? = null
+
     override fun tick(tick: Long) = fail("cognition must never drive the tick")
 
     override fun liveBodies(): Set<AgentId> = fail("cognition does not enumerate bodies")

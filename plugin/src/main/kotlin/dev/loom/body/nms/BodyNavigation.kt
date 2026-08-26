@@ -50,7 +50,7 @@ import java.util.UUID
  * with the navigator of whatever a mob is riding. A Loom body rides nothing, so today
  * the two are the same thing and the accessor is simply the one that stays right.
  */
-private val LoomBodyEntity.navigator: PathNavigation get() = getNavigation()
+internal val LoomBodyEntity.navigator: PathNavigation get() = getNavigation()
 
 /**
  * Routes [this] body toward the whole-block target ([x], [y], [z]) if [movement] allows

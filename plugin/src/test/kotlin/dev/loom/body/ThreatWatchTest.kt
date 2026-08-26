@@ -1,5 +1,6 @@
 package dev.loom.body
 
+import dev.loom.body.nms.BodyScene
 import dev.loom.body.nms.threatsIn
 import dev.loom.contract.Bearing
 import dev.loom.contract.DayPhase
@@ -389,6 +390,39 @@ class ThreatWatchTest {
     }
 
     @Test
+    fun twoIdenticalHostilesAtTheSameDistanceStillNameOneExactly() {
+        // The case a description could not settle and only a handle can. Two zombies of
+        // the same kind the same distance off are indistinguishable in everything a mind
+        // is told except the ref, so the sighting has to name the *candidate*, first in
+        // the order the perception bound put them in, and the flee that answers it has to
+        // reach that creature rather than whichever of the two the body finds first.
+        val watch = ThreatWatch(FakeClock())
+        val refs = EntityRefs()
+        val nearer = UUID.randomUUID()
+        val other = UUID.randomUUID()
+        val requestId = "req-twins"
+        val issued = refs.issue(ada, requestId, listOf(nearer, other))
+        val scene =
+            sceneOf(
+                requestId,
+                listOf(
+                    observation("entity.minecraft.zombie", 4.0, issued[0].handle),
+                    observation("entity.minecraft.zombie", 4.0, issued[1].handle),
+                ),
+            )
+
+        val outcome = watch.consider(ada, threatsIn(ada, scene, refs), { true })
+
+        val sighted = assertNotNull(outcome.sighted)
+        assertEquals(issued[0].handle, sighted.ref, "ties keep the order the perception arrived in")
+        assertEquals(
+            RefResolution.Bound(nearer),
+            refs.resolve(ada, requestId, sighted.ref),
+            "the handle must resolve to that candidate's own creature, not to its twin",
+        )
+    }
+
+    @Test
     fun somethingThatDoesNotHuntAVillagerIsNotAThreatAtAll() {
         // A cow in view is not a threat and must not consume a bound - not the cadence,
         // not the night's budget, and not a path search.
@@ -478,8 +512,8 @@ class ThreatWatchTest {
         val zombieSubject = UUID.randomUUID()
         val requestId = "req-approach"
         val issued = refs.issue(ada, requestId, listOf(zombieSubject, UUID.randomUUID()))
-        val perception =
-            perceptionOf(
+        val scene =
+            sceneOf(
                 requestId,
                 listOf(
                     observation("entity.minecraft.zombie", 4.0, issued[0].handle),
@@ -487,7 +521,7 @@ class ThreatWatchTest {
                 ),
             )
 
-        val candidates = threatsIn(ada, perception, refs)
+        val candidates = threatsIn(ada, scene, refs)
         val outcome = watch.consider(ada, candidates, { true })
 
         assertEquals(1, candidates.size, "only the hostile is a candidate")
@@ -506,13 +540,13 @@ class ThreatWatchTest {
         // Without a subject the watch cannot tell this hostile from the next one, and a
         // body fleeing a guess is worse than a body told nothing.
         val refs = EntityRefs()
-        val perception =
-            perceptionOf(
+        val scene =
+            sceneOf(
                 "req-stale",
                 listOf(observation("entity.minecraft.pillager", 3.0, "e404")),
             )
 
-        assertTrue(threatsIn(ada, perception, refs).isEmpty())
+        assertTrue(threatsIn(ada, scene, refs).isEmpty())
     }
 
     private fun observation(
@@ -528,13 +562,27 @@ class ThreatWatchTest {
         ref = handle,
     )
 
+    /**
+     * A scene as the body hands one to the threat rule: the request its refs were minted
+     * under, and what it saw.
+     *
+     * A [BodyScene] rather than a [Perception] because that is what a sighting is found in.
+     * The trigger arrives afterwards, out of the sighting itself, so there is no moment at
+     * which a perception claims a goal review that never happened.
+     */
+    private fun sceneOf(
+        requestId: String,
+        surroundings: List<Observation>,
+    ) = BodyScene(requestId, surroundings) { trigger -> perceptionOf(requestId, surroundings, trigger) }
+
     private fun perceptionOf(
         requestId: String,
         surroundings: List<Observation>,
+        trigger: Trigger = Trigger.GoalReview,
     ) = Perception(
         requestId = requestId,
         agentId = ada.value,
-        trigger = Trigger.GoalReview,
+        trigger = trigger,
         importance = DecisionImportance.ROUTINE,
         capturedTick = 42,
         selfState =
