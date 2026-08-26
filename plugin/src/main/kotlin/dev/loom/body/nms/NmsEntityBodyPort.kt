@@ -218,7 +218,15 @@ class NmsEntityBodyPort(
             if (spent) {
                 IntentOutcome.Rejected("the energy reserve is spent; this agent has ended")
             } else {
-                body.applyIntent(intent, movement, currentTick())
+                // The ref seam is passed as a function rather than the store itself: what a
+                // handle means is scoped to the agent and the request that minted it, and
+                // the body has no business knowing either. An intent no perception asked
+                // for carries no request, so it resolves against none and is refused as
+                // stale - the honest answer, since no request of this agent's ever named
+                // the threat it is asking to run from.
+                body.applyIntent(intent, movement, currentTick()) { handle ->
+                    refs.resolve(agentId, requestId.orEmpty(), handle)
+                }
             }
         journal.recordAction(
             agentId,

@@ -42,6 +42,7 @@ import dev.loom.body.BODY_FOLLOW_RANGE_BLOCKS
 import dev.loom.body.BodyLocation
 import dev.loom.body.IntentOutcome
 import dev.loom.body.NavigationPolicy
+import dev.loom.body.RefResolution
 import dev.loom.body.hasTravelled
 import dev.loom.contract.Intent
 import net.minecraft.network.chat.Component
@@ -337,6 +338,7 @@ class LoomBodyEntity(
         intent: Intent,
         movement: NavigationPolicy,
         tick: Long,
+        threatOf: (String) -> RefResolution,
     ): IntentOutcome =
         when (intent) {
             is Intent.MoveTo -> {
@@ -359,7 +361,12 @@ class LoomBodyEntity(
             }
 
             is Intent.Say -> IntentOutcome.Unsupported("say")
-            is Intent.Flee -> IntentOutcome.Unsupported("flee")
+
+            // The one intent that names something the body saw rather than a place. It is
+            // resolved through the port's ref seam, which is what [threatOf] carries in:
+            // the body must not be able to turn a handle into a creature by itself, or a
+            // stale name would quietly act on whatever holds it now.
+            is Intent.Flee -> retreatFrom(intent.from, threatOf, movement, tick)
         }
 
     /**

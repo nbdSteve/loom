@@ -22,15 +22,26 @@
 package dev.loom.body.nms
 
 import dev.loom.body.BodyLocation
+import dev.loom.body.FLEE_SPEED_MODIFIER
 import dev.loom.body.IntentOutcome
 import dev.loom.body.NavigationPolicy
 import dev.loom.body.PATH_REQUEST_ACCURACY_BLOCKS
+import dev.loom.body.RETREAT_SEARCH_HORIZONTAL_BLOCKS
+import dev.loom.body.RETREAT_SEARCH_VERTICAL_BLOCKS
+import dev.loom.body.RefResolution
+import dev.loom.body.RetreatRefusal
 import dev.loom.body.WALK_SPEED_MODIFIER
 import dev.loom.body.Walker
 import dev.loom.body.blocksApart
+import dev.loom.body.describe
+import dev.loom.body.refusalFor
 import net.minecraft.core.BlockPos
+import net.minecraft.server.level.ServerLevel
+import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.ai.navigation.PathNavigation
+import net.minecraft.world.entity.ai.util.LandRandomPos
 import net.minecraft.world.level.pathfinder.Path
+import java.util.UUID
 
 /**
  * The body's own navigator.
@@ -70,7 +81,103 @@ internal fun LoomBodyEntity.walkToward(
     // The contract's MoveTo names three coordinates and no world, so a target is always
     // a place in the body's own world.
     val target = BodyLocation(here.world, x.toDouble(), y.toDouble(), z.toDouble())
-    return movement.route(BodyWalker(this), here, target, tick)
+    return movement.route(BodyWalker(this, WALK_SPEED_MODIFIER), here, target, tick)
+}
+
+/**
+ * Sets [this] body running from [threat] if [movement] allows it on [tick], and says what
+ * happened either way.
+ *
+ * Two engine calls and no policy. `LandRandomPos.getPosAway` is the vanilla retreat search -
+ * the same one `AvoidEntityGoal` uses - and it answers with somewhere the body can *stand*,
+ * near itself and on the far side from [threat], or with nothing at all. Whatever it offers
+ * is then routed to through [NavigationPolicy] exactly like a target the mind named, so a
+ * retreat inherits the reach, the per-tick search budget, the node budget and the hazard
+ * prices rather than getting a private path of its own. Loom picks the direction; the engine
+ * picks the ground and the way there.
+ *
+ * The one thing that differs from an ordinary walk is the pace: a retreat is walked at
+ * [FLEE_SPEED_MODIFIER] rather than [WALK_SPEED_MODIFIER], which is the whole of "running".
+ *
+ * Nowhere to go is a refusal in its own right, and it stops the body: the search failing
+ * means the ground offered nothing within its bounds, so a body left walking its previous
+ * route would be walking it under a flee the log recorded as refused. Every other refusal
+ * comes back out of [NavigationPolicy.route], which stops the body for the same reason.
+ *
+ * The retreat target is named in the accepted detail because it is the one fact about a
+ * flight nothing else records: the threat is in the intent, the route is in the outcome, and
+ * where the body decided to go is only knowable here.
+ */
+internal fun LoomBodyEntity.fleeFrom(
+    threat: LivingEntity,
+    movement: NavigationPolicy,
+    tick: Long,
+): IntentOutcome {
+    val here = whereItIs()
+    val away =
+        LandRandomPos.getPosAway(
+            this,
+            RETREAT_SEARCH_HORIZONTAL_BLOCKS,
+            RETREAT_SEARCH_VERTICAL_BLOCKS,
+            threat.position(),
+        )
+    if (away == null) {
+        stopWalking()
+        return IntentOutcome.Rejected(describe(RetreatRefusal.NoRetreat))
+    }
+    val target = BodyLocation(here.world, away.x, away.y, away.z)
+    return when (val outcome = movement.route(BodyWalker(this, FLEE_SPEED_MODIFIER), here, target, tick)) {
+        is IntentOutcome.Accepted -> IntentOutcome.Accepted("retreating to ${namedBlock(target)}, ${outcome.effect}")
+        else -> outcome
+    }
+}
+
+/**
+ * Sets [this] body running from whatever [handle] named, or says why it did not.
+ *
+ * The handle is resolved through [threatOf] - the port's request-scoped [dev.loom.body.EntityRefs]
+ * seam, the only thing that can turn a name the mind used back into a creature - and then
+ * looked for in *this body's own world*. Both halves can refuse, and the refusals mean
+ * different things ([RetreatRefusal]), so the resolution's own answer is preferred and
+ * `ThreatGone` is what is left when the handle was good and the creature is not there.
+ *
+ * A threat that is dead, despawned, or in another dimension all arrive as the same absence,
+ * which is the honest answer: the lookup is scoped to one level, so a creature in another
+ * world is simply not found, and a body must never be sent fleeing a position from a
+ * dimension it is not in.
+ *
+ * Every refusal stops the body. A flee that could not be carried out must not leave the
+ * previous route running, or the log would show `moved` records after the `rejected` one -
+ * movement under an intent Loom refused, which is the rule `NavigationPolicy.route` exists
+ * to hold for the granted path.
+ */
+internal fun LoomBodyEntity.retreatFrom(
+    handle: String,
+    threatOf: (String) -> RefResolution,
+    movement: NavigationPolicy,
+    tick: Long,
+): IntentOutcome {
+    val resolution = threatOf(handle)
+    val threat = if (resolution is RefResolution.Bound) livingThreat(resolution.subject) else null
+    if (threat == null) {
+        stopWalking()
+        return IntentOutcome.Rejected(describe(refusalFor(resolution) ?: RetreatRefusal.ThreatGone))
+    }
+    return fleeFrom(threat, movement, tick)
+}
+
+/**
+ * The living creature [subject] names in this body's own world, or `null`.
+ *
+ * Scoped to the body's level on purpose: `ServerLevel.getEntity` answers only for entities
+ * that level holds, so a threat in another dimension comes back as an absence rather than as
+ * a position in a world the body cannot walk in. A creature the world still holds but has
+ * finished with is refused too - a body cannot run from something that is already dead.
+ */
+private fun LoomBodyEntity.livingThreat(subject: UUID): LivingEntity? {
+    val here = level() as? ServerLevel ?: return null
+    val found = here.getEntity(subject)
+    return if (found is LivingEntity && found.isAlive) found else null
 }
 
 /**
@@ -81,8 +188,9 @@ internal fun LoomBodyEntity.walkToward(
  */
 private class BodyWalker(
     private val body: LoomBodyEntity,
+    private val speedModifier: Double,
 ) : Walker {
-    override fun followRouteTo(target: BodyLocation): IntentOutcome = body.followRouteTo(target)
+    override fun followRouteTo(target: BodyLocation): IntentOutcome = body.followRouteTo(target, speedModifier)
 
     override fun stopWalking() {
         body.stopWalking()
@@ -106,7 +214,10 @@ private class BodyWalker(
  * blocks off does not get a refusal, it gets a route somewhere else - which is why the
  * record measures the route's own end against the block the mind named. See [describeRoute].
  */
-private fun LoomBodyEntity.followRouteTo(target: BodyLocation): IntentOutcome {
+private fun LoomBodyEntity.followRouteTo(
+    target: BodyLocation,
+    speedModifier: Double,
+): IntentOutcome {
     val named = namedBlock(target)
     // Accuracy 0 routes to the named block itself; this overload also fixes the region
     // margin the hold radius is derived from. See Navigation.kt.
@@ -114,7 +225,7 @@ private fun LoomBodyEntity.followRouteTo(target: BodyLocation): IntentOutcome {
     val path = navigator.createPath(block, PATH_REQUEST_ACCURACY_BLOCKS)
     return when {
         path == null -> IntentOutcome.Rejected("the engine offered no route to $named")
-        !navigator.moveTo(path, WALK_SPEED_MODIFIER) ->
+        !navigator.moveTo(path, speedModifier) ->
             IntentOutcome.Rejected("the navigator would not follow the route to $named")
         else -> IntentOutcome.Accepted("walking to $named ${describeRoute(path, target)}")
     }
