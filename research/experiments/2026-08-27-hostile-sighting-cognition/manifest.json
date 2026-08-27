@@ -1,0 +1,1040 @@
+{
+ "schemaVersion": "loom-experiment-manifest/1",
+ "experimentId": "2026-08-27-hostile-sighting-cognition",
+ "title": "Does a hostile in view reach an agent's mind before its next goal review, and what does noticing it cost?",
+ "sourceCommit": "f1d03a36e95e9cccff7a00185fbd14353ec028ff",
+ "sourceCommitShort": "f1d03a3",
+ "sourceRepository": "loom",
+ "sourceBranch": "fm/loom-threat-trigger",
+ "fieldProvenance": "Every field outside an \"attested\" block is either derived from body-events.jsonl or a setting the run was configured with. An \"attested\" block holds values the operator supplied from outside the raw evidence and names where they came from, so a reader can tell what they can re-check from this directory and what they are taking on trust. See research/README.md.",
+ "rawEvidence": {
+  "file": "body-events.jsonl",
+  "format": "newline-delimited JSON, one BodyEventRecord per line",
+  "sha256": "1575eafade99d51565daad1132bae42e90038312b3dd556093e7ef0bc3208277",
+  "bytes": 330396,
+  "records": 2407,
+  "immutable": true,
+  "credentialScan": {
+   "scannedFor": [
+    "sk-",
+    "api[_-]?key",
+    "secret",
+    "token=",
+    "bearer",
+    "password",
+    "credential",
+    "Authorization"
+   ],
+   "matches": 0,
+   "note": "Case-insensitive regex sweep of the patterns above over all three files in this directory. Zero matches in body-events.jsonl and README.md. The only matches anywhere are inside this manifest: the scannedFor list itself, and the word `credential` in prose saying none existed - so a reader repeating the grep should expect those and nothing else. The mind ran on the shipped ScriptedBackend with no provider configured, so no credential and no provider error text existed anywhere in the run to leak. No prompt text is recorded either: a `decided` record carries the mind's own one-line reasoning, never the prompt it was given. The directory was also swept for local filesystem paths, machine names and account identifiers, including the bootstrap client's username and uuid, with no matches."
+  }
+ },
+ "environment": {
+  "server": {
+   "software": "Paper",
+   "minecraftVersion": "1.21.1",
+   "protocol": 767,
+   "build": 133,
+   "buildSha256": "39bd8c00b9e18de91dcabd3cc3dcfa5328685a53b7187a2f63280c22e2d287b9"
+  },
+  "world": {
+   "levelType": "minecraft:flat",
+   "difficulty": "normal",
+   "spawnMonsters": true,
+   "doMobSpawning": false,
+   "doDaylightCycle": false,
+   "randomTickSpeed": 0,
+   "timeOfDay": 18000,
+   "allowNether": false,
+   "onlineMode": false,
+   "viewDistance": 6,
+   "note": "Hostile behaviour was left on (difficulty normal, spawn-monsters true) but ambient spawning was turned off, so the only hostile in the world was the one deliberately summoned. The clock was pinned to midnight with doDaylightCycle false so the zombie could not burn away mid-run, and randomTickSpeed 0 so nothing else in the world changed."
+  },
+  "scene": {
+   "bodySpawn": "1.50,-60.00,9.50",
+   "threat": "minecraft:zombie, persistent, summoned at 1.5,-60,15.5",
+   "threatSeparationBlocks": 6.0,
+   "note": "6 blocks is inside PIVOTAL_THREAT_DISTANCE_BLOCKS (8), so the first sighting was priced Pivotal by construction. Derived positions are in the evidence; the summon itself is attested from the console."
+  },
+  "clientPresence": {
+   "clientGoneTick": 1840,
+   "clientGoneTickDerivation": "Attested wall clock: tick 0 is the server's \"Done\" line and the client's \"left the game\" line is 92 s later, so 1840 ticks. Second-resolution, so +-20 ticks.",
+   "perceptionsWhileClientConnected": 2,
+   "perceptionsAfterClientLeft": 70,
+   "observationsWhileClientConnected": [
+    1,
+    2
+   ],
+   "observationsAfterClientLeft": [
+    1
+   ],
+   "note": "This run cannot claim an empty scene, and does not: a client was connected for the first 41 s and /loombody spawn places the body where the sender stands, so the client was inside the 24-block perception bound for every perception before clientGoneTick. Those perceptions report 2 observations where the later ones report 1, which is the player being one of them. What the run does establish unattended is everything after clientGoneTick, which is the whole of the debounce, suppression and continuation evidence. The one cycle that matters most - the first Pivotal sighting - falls before it, and Limitations in README.md says so."
+  },
+  "attested": {
+   "source": "the operator's harness and the server log, neither of which is committed; not computable from body-events.jsonl",
+   "jvm": "Amazon Corretto 21",
+   "bootstrapClientConnectedSeconds": 41,
+   "bootstrapClientNote": "One offline-mode client (mineflayer) joined 92 s before it left, was opped, issued /loombody spawn agent-proof, and disconnected. It issued no command after the spawn and nothing intervened after it left; the server reported 0 of a max of 2 players online for the rest of the run.",
+   "watchNote": "No /loomwatch watch was ever attached, by a client or from the console, so no observer view was ever rendered. The event log cannot show this either way, which is why it is attested here: the observation path only reads records and appends none of its own.",
+   "threatSummonTick": 1780,
+   "threatSummonNote": "The zombie was summoned from the console 89 s after tick 0, i.e. tick 1780 at second resolution. Attested because a summon is not a body event."
+  }
+ },
+ "provenance": {
+  "backend": "scripted-stand-in",
+  "backendNote": "LOOM_COGNITION_BACKEND unset, so the shipped ScriptedBackend answered every request. No provider was configured and no credential existed. The decisions are therefore Loom's own routing and the body's own actuation under test, not a model's judgement - see scientificUsability.outOfScope.",
+  "decisionsByStamp": [
+   {
+    "tier": "NOTABLE",
+    "model": "scripted-stand-in",
+    "promptVersion": "notable-v7",
+    "decisions": 65
+   },
+   {
+    "tier": "PIVOTAL",
+    "model": "scripted-stand-in",
+    "promptVersion": "pivotal-v7",
+    "decisions": 5
+   },
+   {
+    "tier": "ROUTINE",
+    "model": "scripted-stand-in",
+    "promptVersion": "routine-v7",
+    "decisions": 2
+   }
+  ],
+  "attested": {
+   "source": "sha256 of the artefacts the run used, which are not committed",
+   "pluginJarSha256": "387654c231a98a5e79945effdccba4f193cfef7b1a570368589ade41d67708e0",
+   "cognitionBinarySha256": "694bde639ea5645aae186a44a9c295e42fe563331ff16e647290c7c589f2300b"
+  }
+ },
+ "timing": {
+  "ticksPerSecond": 20,
+  "firstTick": 1214,
+  "lastTick": 5910,
+  "tickSpan": 4696,
+  "spanSeconds": 234.8,
+  "attested": {
+   "source": "the server log's own timestamps, which are not committed; local clock UTC+10",
+   "startedUtc": "2026-08-27T22:27:46Z",
+   "endedUtc": "2026-08-27T22:32:41Z",
+   "startToTeardownSeconds": 295,
+   "clientConnectedUtc": "2026-08-27T22:28:37Z",
+   "clientLeftUtc": "2026-08-27T22:29:18Z",
+   "threatSummonedUtc": "2026-08-27T22:29:15Z",
+   "unattendedWindowSeconds": 203,
+   "endedBy": "an operator-issued `stop`; the agent was alive and the despawn at lastTick is Loom putting its body away on plugin disable",
+   "processExitCodes": {
+    "server": 0,
+    "cognition": 143,
+    "client": 0
+   }
+  }
+ },
+ "eventCounts": {
+  "total": 2407,
+  "agent": {
+   "agentId": "agent-proof",
+   "records": 2364,
+   "byEvent": {
+    "spawned": 1,
+    "perceived": 72,
+    "decided": 72,
+    "intentApplied": 72,
+    "energyChanged": 1,
+    "retreating": 160,
+    "moved": 1937,
+    "threatSuppressed": 48,
+    "despawned": 1
+   }
+  },
+  "world": {
+   "agentId": "loom:world",
+   "records": 43,
+   "byEvent": {
+    "worldLoaded": 43
+   }
+  }
+ },
+ "perceptions": {
+  "total": 72,
+  "byTrigger": {
+   "goalReview": 2,
+   "threatSighted": 70
+  },
+  "observationCounts": {
+   "1": 71,
+   "2": 1
+  },
+  "firstThreatSightedTick": 1779
+ },
+ "threatAccounting": {
+  "sightingsThatReachedTheMind": 70,
+  "sightingsSuppressed": 48,
+  "suppressionsByTag": {
+   "threatDebounced": 36,
+   "threatUnchanged": 12
+  },
+  "pivotalCallsSpent": 5,
+  "pivotalCallsPerNightConfigured": 8,
+  "pivotalTicks": [
+   1780,
+   3540,
+   4400,
+   4980,
+   5580
+  ],
+  "nightlyCapReached": false,
+  "immediacy": {
+   "threatSummonTickAttested": 1780,
+   "firstThreatSightedPerceptionTick": 1779,
+   "firstAnswerTick": 1780,
+   "perceptionToAnswerTicks": 1,
+   "goalReviewCadenceTicks": 2400,
+   "why": "The sighting reached the mind in the same tick the threat appeared, and was answered in it, against a scheduled goal review 2400 ticks apart. That gap is the whole point of the trigger."
+  }
+ },
+ "retreatAccounting": {
+  "records": 160,
+  "byTag": {
+   "retreatStarted": 67,
+   "retreatContinued": 26,
+   "retreatSafe": 64,
+   "retreatFailed": 3
+  },
+  "fleeDecisions": 70,
+  "fleeOutcomes": {
+   "accepted": 67,
+   "rejected": 3
+  },
+  "tagsNeverExercised": [
+   "retreatPendingGround",
+   "retreatPendingBudget",
+   "retreatThreatGone",
+   "retreatThreatForgotten",
+   "retreatThreatUnnamed",
+   "retreatSuperseded"
+  ],
+  "tagsNeverExercisedWhy": "Six of EventTag's ten retreat tags never occurred, so nothing here proves them. A flight held for the ground or for a search token, a threat that died or despawned, a ref from the wrong request, and a flight superseded by another intent are all unexercised by this run and rest on unit tests alone.",
+  "refusalReasons": {
+   "nothing worth retreating to in 4 look(s): none was 3.0 blocks off and 2.0 blocks further from the threat": 3
+  },
+  "continuationsWithoutAModelCall": {
+   "continuations": 26,
+   "continuationsSharingATickWithADecision": 0,
+   "why": "A continuation is driven from the actuation branch of the body tick, so it must never coincide with a decision. Zero is the claim that a flight carries on between goal reviews for free."
+  }
+ },
+ "decisionsNote": "One row per `decided` record, joined on requestId to the perception it answers and to what the body did with it. `trigger` and `observations` come from the perceived record, `outcome` from the intentApplied record.",
+ "decisions": [
+  {
+   "tick": 1300,
+   "requestId": "2a4059ca-1eb4-4f17-ac7e-41e935906a6b",
+   "trigger": "goalReview",
+   "observations": 1,
+   "tier": "ROUTINE",
+   "promptVersion": "routine-v7",
+   "intent": "idle",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 1780,
+   "requestId": "7e808473-39f9-4469-ba95-4f2be8fdf339",
+   "trigger": "threatSighted",
+   "observations": 2,
+   "tier": "PIVOTAL",
+   "promptVersion": "pivotal-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 1880,
+   "requestId": "0b097e01-b22c-4528-b408-7a20555dd3fd",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 1920,
+   "requestId": "de152cfc-9425-4877-a852-948001bb556c",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 1960,
+   "requestId": "a48b3d11-91cf-4702-bf92-e73c6a442317",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2000,
+   "requestId": "4f602af6-80e0-4da5-9060-c1fd1abe14e3",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2040,
+   "requestId": "6810ad3f-146d-45ba-80ed-417e239da312",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2100,
+   "requestId": "5997cf29-f890-48fb-a2ad-00cc826b32c1",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2140,
+   "requestId": "4ec371a7-6d6a-481c-9442-d949a8e9b6e4",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2180,
+   "requestId": "4cc084e6-2ebf-43b4-9271-0c937128d7ed",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2220,
+   "requestId": "18b09d3f-4acf-499a-afc9-4d899336955b",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2280,
+   "requestId": "65c30bf7-fce1-439e-b82f-60232d142eba",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2320,
+   "requestId": "c17b9c46-5dbc-46bc-ae90-f68123fbcf9d",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2380,
+   "requestId": "28fe3fa8-a3d2-4cc1-bffa-bd95f899eab4",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2440,
+   "requestId": "942af0b2-f964-4ec7-91a0-4c74d1d76ed8",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2500,
+   "requestId": "6b8325df-2f37-48be-aeea-072e80540288",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2560,
+   "requestId": "ed20c1f4-9f4d-4307-8197-589003e00374",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2600,
+   "requestId": "08dec1dd-feba-453f-b8b4-8f94e606c212",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2640,
+   "requestId": "cd1a20c3-3232-4e32-b59d-6ba0e20159af",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2680,
+   "requestId": "8b5494e7-9c0c-4d00-a619-a0a8b9bb7a2f",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2720,
+   "requestId": "59d80cbc-a140-4bfe-b65f-0a5374613149",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2780,
+   "requestId": "9444dd2e-181e-4a9a-9651-41c1b7d59221",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2820,
+   "requestId": "8493ad07-b2f5-4a66-a9f7-33db9b90d430",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2860,
+   "requestId": "32b5e3b2-f4df-45d7-b267-4fcaba6368b1",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 2920,
+   "requestId": "e653275e-5043-4e50-8f82-927dc012d55e",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3000,
+   "requestId": "13d89c28-e722-43a8-b595-1fb63be8aaef",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3040,
+   "requestId": "48149078-30da-49b5-a31e-2bc110d9ec33",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3100,
+   "requestId": "4f55cc63-b92b-4838-8fa0-8a3adcf3dec1",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3140,
+   "requestId": "fcf2a7d3-33c6-4a9a-bcbe-c10ba5179768",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3200,
+   "requestId": "26782507-0ec8-48ce-9be5-e002a0b24cbe",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3240,
+   "requestId": "8b97c8ff-cc34-4974-81ca-537a145a5151",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3280,
+   "requestId": "46430c25-e4d0-4655-9d0b-1d472e059a02",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3320,
+   "requestId": "07ddb26e-f807-411f-aa30-6a798dbfe3cf",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3380,
+   "requestId": "d77c751e-8701-4574-937b-6235e8fd864c",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "rejected"
+  },
+  {
+   "tick": 3540,
+   "requestId": "5ff0187c-75c2-44d6-9603-e2aa7df0c931",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "PIVOTAL",
+   "promptVersion": "pivotal-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3680,
+   "requestId": "7c88130d-e8e8-4636-9243-7511fec37e1c",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3740,
+   "requestId": "a4df5f7b-53b6-4828-b43b-f6beb74a7c36",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3800,
+   "requestId": "798e6c2a-0686-4e0f-9a61-e42ba397d5d3",
+   "trigger": "goalReview",
+   "observations": 1,
+   "tier": "ROUTINE",
+   "promptVersion": "routine-v7",
+   "intent": "idle",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3800,
+   "requestId": "145f7f54-4cb8-479f-8e5d-0178312b3c8c",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3840,
+   "requestId": "e9ac60dc-32cf-4f42-bb99-8082c6f24a45",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3880,
+   "requestId": "71b8d51c-cc8c-4f8f-b928-fbf514c4dd74",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3920,
+   "requestId": "3aa9847e-6faa-4ab1-904f-0ac49b5cd9fa",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 3980,
+   "requestId": "723ebc0a-dd0d-4632-b501-14e64cb00d65",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4040,
+   "requestId": "74a296b5-2add-42da-b39d-d78350ad4ecc",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4100,
+   "requestId": "7110d82f-bf47-4bdf-940c-df482c7311f0",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4140,
+   "requestId": "acb221ad-5009-4986-9dde-e9344efcabcd",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4200,
+   "requestId": "80203df0-ab1e-4513-a5a5-9bbcd4bc3be3",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4240,
+   "requestId": "9ab5df56-d6db-4b87-8050-d7acfbf99dbd",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "rejected"
+  },
+  {
+   "tick": 4400,
+   "requestId": "4230fe85-ab77-40fc-8726-eec0163c6106",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "PIVOTAL",
+   "promptVersion": "pivotal-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4500,
+   "requestId": "2002c597-7df9-4aad-b010-a654738a06d8",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4560,
+   "requestId": "5dbce750-4cab-40f4-8c48-097a5f29031e",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4620,
+   "requestId": "82d80a04-92d0-4642-9b3b-43029273413c",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4660,
+   "requestId": "a77e128a-9a6a-489a-9014-d502c6597ad2",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4720,
+   "requestId": "f830b2a9-b1f2-454c-94f1-c9f183a1628c",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4760,
+   "requestId": "ae7765df-69b9-4094-b803-440506ed521d",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4800,
+   "requestId": "a9923f13-11f3-4ebf-b08f-aa4a78932f92",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 4980,
+   "requestId": "54aedd86-0408-4c69-b308-2b57bb4b00d8",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "PIVOTAL",
+   "promptVersion": "pivotal-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5080,
+   "requestId": "eabdef28-ade7-47de-99c3-427438970c7c",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5140,
+   "requestId": "98b00b27-a5f5-4db8-9f33-eaa1ba74d1f3",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5180,
+   "requestId": "bddf21e1-13e0-4146-aeaa-647ecd322097",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5220,
+   "requestId": "63401cdb-201c-4fdd-b16d-7f4908d6137a",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5280,
+   "requestId": "0738349f-4679-4904-b5b8-d8a32f2f3bc8",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5340,
+   "requestId": "f488ab99-591b-45d5-bf37-c87eb5492ba1",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5400,
+   "requestId": "5f5c2c4d-54fa-4f25-8326-6d84807b1b79",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5440,
+   "requestId": "01ab7e6d-0ca7-42f7-bc89-4e1cfa9ea3ae",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "rejected"
+  },
+  {
+   "tick": 5580,
+   "requestId": "99f1b5e9-4414-476d-8fdb-5093e4892be2",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "PIVOTAL",
+   "promptVersion": "pivotal-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5680,
+   "requestId": "1fa8d403-98d5-44dc-848a-d071175a23f5",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5720,
+   "requestId": "535ceebe-9c07-46bb-bce2-9aa3688b31a4",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5760,
+   "requestId": "9c63c9b0-7844-486c-9585-40a27abea5d2",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5800,
+   "requestId": "06d1ade1-f2ba-4bb3-b7ec-5f0e21a913d1",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5860,
+   "requestId": "2b2555b6-ca63-4083-a991-6b605b8696d7",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  },
+  {
+   "tick": 5900,
+   "requestId": "7588bd63-a83f-4617-81c5-65937ee31e5d",
+   "trigger": "threatSighted",
+   "observations": 1,
+   "tier": "NOTABLE",
+   "promptVersion": "notable-v7",
+   "intent": "flee",
+   "outcome": "accepted"
+  }
+ ],
+ "vitals": {
+  "reserveFirst": 100.0,
+  "reserveLast": 86.95555555555555,
+  "reserveSpent": 13.0444,
+  "healthMin": 20.0,
+  "healthLast": 20.0,
+  "note": "Health never left capacity, so the zombie landed no blow in the whole run: the flight kept the body out of reach. The reserve fell only by ordinary metabolism."
+ },
+ "integrityChecks": {
+  "worldHoldFailed": {
+   "records": 0,
+   "required": 0,
+   "pass": true,
+   "why": "A failed chunk hold means a removal classified as a death may have been an unload, and also means a path search or a perception may have read an unloaded chunk as empty."
+  },
+  "cognitionUnavailable": {
+   "records": 0,
+   "required": 0,
+   "pass": true,
+   "why": "Every request the body submitted was answered, so no suppression or refusal below is a mind that simply failed to reply."
+  },
+  "decisionAccounting": {
+   "decided": 72,
+   "intentApplied": 72,
+   "decisionDiscarded": 0,
+   "unanswered": [],
+   "pass": true,
+   "why": "Exactly one intentApplied or decisionDiscarded per decided, joined on requestId."
+  },
+  "perceptionDecisionPairing": {
+   "decisionsWithNoPerception": [],
+   "pass": true,
+   "why": "Every decision answers a perception this log recorded, so no decision was taken on a scene the record cannot show."
+  },
+  "entityRefResolution": {
+   "fleeDecisions": 70,
+   "refusedForTheRef": 0,
+   "pass": true,
+   "why": "A flee names one creature by a request-scoped handle. A handle from the wrong request, or one no request issued, is refused as retreatThreatForgotten or retreatThreatUnnamed. Zero means every ref the mind named back resolved to the creature the body had offered it."
+  },
+  "vitalsRecordsAfterDeath": {
+   "deaths": 0,
+   "vitalsRecordsAfter": 0,
+   "pass": true,
+   "why": "No death occurred, so the rule that no vitals record may follow one is untested rather than passed. Recorded so a reader is not left to infer it."
+  },
+  "observerContamination": {
+   "perceptionsWhileClientConnected": 2,
+   "perceptionsAfterClientLeft": 70,
+   "pass": null,
+   "why": "Deliberately not a pass/fail here. This run needed a client to place the body, and /loombody spawn places it where the sender stands, so the client was inside the perception bound until it left. See environment.clientPresence.note and Limitations in README.md: the unattended majority of the run is clean, the first Pivotal cycle is not."
+  },
+  "droppedRecordWarnings": {
+   "attested": {
+    "source": "the server log, which is not committed",
+    "serverLogWarnings": 0,
+    "why": "FileBodyEventLog counts records that never reached the file and surfaces the count as a server-log warning. The log carried no \"body event log\" warning, so no record was dropped and the counts above are the whole run."
+   }
+  }
+ },
+ "knownWarnings": [
+  {
+   "text": "No key layers in MapLike[{}]",
+   "occurrences": 2,
+   "when": "twice during world load, before the plugin enabled",
+   "benign": true,
+   "why": "A Paper/Mojang datapack-parsing complaint about an empty layers entry in the flat-world preset. Identical to the one recorded in 2026-08-21-openai-single-agent-survival. It is unrelated to Loom, precedes every Loom record, and nothing in the run depends on it."
+  }
+ ],
+ "outcome": "The agent survived the run untouched. A zombie summoned 6 blocks away was noticed within the same tick, priced Pivotal, answered with a flee naming that one creature by its request-scoped ref, accepted, and carried on by the body's own tick until the threat was out of range - repeatedly, over 203 unattended seconds, with sightings suppressed in between rather than answered.",
+ "scientificUsability": {
+  "verdict": "usable as a composition proof of the threat-and-flight path, not as behavioural data",
+  "scope": [
+   "that a hostile in view raises a trigger within one scan cadence rather than waiting for a goal review",
+   "that the sighting is priced Pivotal inside PIVOTAL_THREAT_DISTANCE_BLOCKS and Notable outside it",
+   "that a flee resolves the request-scoped ref the body issued",
+   "that an accepted flight continues from the body tick without a further model call",
+   "that repeat sightings are suppressed with append-only evidence naming which bound refused them",
+   "that the body's own refusal when the ground offers nowhere better is recorded as retreatFailed rather than passed off as a flight"
+  ],
+  "outOfScope": [
+   "anything about a model's judgement: the mind was the scripted stand-in",
+   "the eight-call nightly ceiling, which this run did not reach (5 of 8 spent)",
+   "predation outcomes: no blow landed, so nothing here measures survival under attack",
+   "starvation: 295 seconds against a 36000-tick reserve",
+   "multi-agent contention for either the path-search bucket or the per-agent nightly budget: one agent"
+  ]
+ }
+}
