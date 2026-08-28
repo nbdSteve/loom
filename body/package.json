@@ -1,0 +1,28 @@
+{
+  "name": "loom-body",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Loom player-body process: one persistent Mineflayer player on a localhost Paper server, driven over the bounded loopback body-control protocol.",
+  "license": "MIT",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "test": "node --test",
+    "lint": "standard",
+    "format": "standard --fix",
+    "check": "npm run lint && npm test"
+  },
+  "dependencies": {
+    "mineflayer": "4.38.0"
+  },
+  "devDependencies": {
+    "standard": "17.1.2"
+  },
+  "standard": {
+    "env": [
+      "node"
+    ]
+  }
+}
