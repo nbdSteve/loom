@@ -7,6 +7,8 @@ const {
   PROTOCOL_VERSION,
   MAX_FRAME_BYTES,
   MAX_ID_CHARS,
+  MAX_COUNT,
+  MIN_REQUESTS_HANDLED,
   LIFECYCLE_STATES,
   OPERATIONS,
   ERROR_CODES,
@@ -14,7 +16,8 @@ const {
   isUsername,
   decodeRequest,
   decodeResponse,
-  encodeLine,
+  encodeRequest,
+  encodeResponse,
   handshakeAccepted,
   statusReport,
   shutdownAccepted,
@@ -22,6 +25,31 @@ const {
 } = require('../src/protocol')
 
 const AGENT = 'agent-alpha'
+
+/**
+ * Strings a frame must never carry in a field that holds an id.
+ *
+ * A POSIX path, a credential path with a newline in it, a Windows path, a
+ * transport error quoting an address, and a bare space: the shapes the protocol's
+ * stated error-output guarantee is about. They are swept through every field that
+ * holds an id, in both directions, because the closed `error` enum bounds the
+ * *reason* on a refusal and says nothing about the ids beside it.
+ *
+ * What is deliberately *not* here is a bare dotted token like
+ * `build-host-07.internal.example`. `ControlId` admits letters, digits, `.`, `_`,
+ * `-` and `:`, so a hostname with no separator in it is a legal id and the next
+ * test says so outright. That is the honest bound: an id is refused for carrying a
+ * separator, whitespace, a quote, a newline or free text - the things that break a
+ * frame or a log line - and a token indistinguishable from a legitimate agent name
+ * cannot be refused for resembling a machine.
+ */
+const LEAK_BEARING = [
+  '/tmp/secret',
+  '/Users/alice/.aws/credentials\nTOKEN',
+  'C:\\Users\\alice\\secrets.txt',
+  'Error: connect ECONNREFUSED 127.0.0.1:25565',
+  'has space'
+]
 
 /** A request with everything the contract requires, so a test can spoil one field. */
 function request (overrides = {}) {
@@ -146,8 +174,8 @@ test('each response the process can write decodes back to itself', () => {
     refusal({ agentId: AGENT, code: 'malformedFrame' })
   ]
   for (const frame of frames) {
-    const decoded = decodeResponse(encodeLine(frame))
-    assert.equal(decoded.ok, true, encodeLine(frame))
+    const decoded = decodeResponse(encodeResponse(frame))
+    assert.equal(decoded.ok, true, encodeResponse(frame))
     assert.deepEqual(decoded.response, frame)
   }
 })
@@ -155,7 +183,7 @@ test('each response the process can write decodes back to itself', () => {
 test('every lifecycle state is reportable, and nothing outside the set is', () => {
   for (const state of LIFECYCLE_STATES) {
     const frame = handshakeAccepted({ requestId: 'req-1', agentId: AGENT, state, username: 'loom_alpha' })
-    assert.equal(decodeResponse(encodeLine(frame)).ok, true, state)
+    assert.equal(decodeResponse(encodeResponse(frame)).ok, true, state)
   }
   for (const state of ['respawning', 'alive', '', 'READY', null, 1]) {
     const line = lineOf({ ...handshakeAccepted({ requestId: 'req-1', agentId: AGENT, state: 'ready', username: 'loom_alpha' }), state })
@@ -170,16 +198,171 @@ test('a shutdown answer may only report the one state a shutdown reaches', () =>
   }
 })
 
-test('a status report\'s numbers are whole and never negative', () => {
-  const good = { requestId: 'req-1', agentId: AGENT, state: 'ready', uptimeMs: 0, stateMs: 0, requestsHandled: 0 }
-  assert.equal(decodeResponse(encodeLine(statusReport(good))).ok, true)
+/** The smallest status report the contract allows, for a test to spoil one field of. */
+function status (overrides = {}) {
+  return {
+    requestId: 'req-1',
+    agentId: AGENT,
+    state: 'ready',
+    uptimeMs: 0,
+    stateMs: 0,
+    requestsHandled: MIN_REQUESTS_HANDLED,
+    ...overrides
+  }
+}
 
+test('a status report\'s numbers are whole and never negative', () => {
+  assert.equal(decodeResponse(encodeResponse(statusReport(status()))).ok, true)
+
+  // Spoiled on the bytes rather than through the builder, because the builder now
+  // refuses these outright - which the next test is about. Both matter: the wire
+  // must refuse what a peer sends, and the builder must refuse what Loom asks it
+  // to send.
   for (const field of ['uptimeMs', 'stateMs', 'requestsHandled']) {
-    for (const value of [-1, 1.5, Number.NaN, '4', null, undefined, Number.MAX_SAFE_INTEGER + 2]) {
-      const line = encodeLine(statusReport({ ...good, [field]: value }))
+    for (const value of [-1, 1.5, Number.NaN, '4', null, undefined, MAX_COUNT + 2]) {
+      const line = lineOf({ ...statusReport(status()), [field]: value })
       assert.equal(decodeResponse(line).code, 'invalidField', `${field}=${String(value)}`)
     }
   }
+})
+
+test('a count is bounded above at the largest integer both runtimes can hold', () => {
+  // The bound the JVM binding and the schema state as 9007199254740991. Below it
+  // the contract admitted a Long the JVM encoded happily and this runtime could
+  // not read back, so one frame was legal to one binding and malformed to the
+  // other.
+  assert.equal(MAX_COUNT, 9007199254740991)
+  assert.equal(MAX_COUNT, Number.MAX_SAFE_INTEGER)
+
+  const atBound = status({ uptimeMs: MAX_COUNT, stateMs: MAX_COUNT, requestsHandled: MAX_COUNT })
+  assert.equal(decodeResponse(encodeResponse(statusReport(atBound))).ok, true)
+
+  for (const field of ['uptimeMs', 'stateMs', 'requestsHandled']) {
+    const line = lineOf({ ...statusReport(status()), [field]: MAX_COUNT + 1 })
+    assert.equal(decodeResponse(line).code, 'invalidField', field)
+  }
+})
+
+test('a status report\'s three numbers must be measurable together', () => {
+  // Neither rule can be a JSON Schema keyword - one compares two properties and
+  // the other contradicts a prose promise the schema made and did not enforce - so
+  // both are the codec's to hold, on the bytes and in the builder alike.
+  const backwards = { ...statusReport(status({ uptimeMs: 1, stateMs: 1 })), stateMs: 2 }
+  assert.deepEqual(decodeResponse(lineOf(backwards)), { ok: false, code: 'invalidField' })
+  assert.throws(() => statusReport(status({ uptimeMs: 1, stateMs: 2 })), /invalidField$/)
+
+  // A status report is itself a request answered, so a report of none has
+  // miscounted its own answer.
+  const uncounted = { ...statusReport(status()), requestsHandled: 0 }
+  assert.deepEqual(decodeResponse(lineOf(uncounted)), { ok: false, code: 'invalidField' })
+  assert.throws(() => statusReport(status({ requestsHandled: 0 })), /invalidField$/)
+
+  // Equal is legal: a process that has just started is in its first state for the
+  // whole of its life so far.
+  assert.equal(decodeResponse(encodeResponse(statusReport(status({ uptimeMs: 7, stateMs: 7 })))).ok, true)
+})
+
+test('a builder refuses a frame its own decoder would refuse', () => {
+  const refused = [
+    // An id that would carry a path, a credential, a machine name or a newline
+    // into a frame - the shapes the protocol's error-output guarantee is about,
+    // and the ones the closed `error` enum does nothing to bound.
+    ...LEAK_BEARING.flatMap((id) => [
+      () => handshakeAccepted({ requestId: id, agentId: AGENT, state: 'ready', username: 'loom_alpha' }),
+      () => handshakeAccepted({ requestId: 'req-1', agentId: id, state: 'ready', username: 'loom_alpha' }),
+      () => statusReport(status({ agentId: id })),
+      () => shutdownAccepted({ requestId: 'req-1', agentId: id }),
+      () => refusal({ requestId: 'req-1', agentId: id, code: 'timeout' }),
+      () => refusal({ requestId: id, agentId: AGENT, code: 'timeout' })
+    ]),
+    // An id past its length bound, and one missing altogether.
+    () => statusReport(status({ agentId: 'a'.repeat(MAX_ID_CHARS + 1) })),
+    () => statusReport(status({ requestId: undefined })),
+    () => refusal({ agentId: undefined, code: 'timeout' }),
+    // A state or a username outside its set.
+    () => handshakeAccepted({ requestId: 'req-1', agentId: AGENT, state: 'respawning', username: 'loom_alpha' }),
+    () => handshakeAccepted({ requestId: 'req-1', agentId: AGENT, state: 'ready', username: 'x' }),
+    () => statusReport(status({ state: 'respawning' })),
+    // A count that is not one.
+    () => statusReport(status({ uptimeMs: -1 })),
+    () => statusReport(status({ stateMs: 1.5 })),
+    () => statusReport(status({ requestsHandled: MAX_COUNT + 2 }))
+  ]
+  for (const build of refused) {
+    assert.throws(build, (thrown) => {
+      // The throw is bounded too, or it would be the leak one layer further out:
+      // the message names the closed-set code and never the frame it refused.
+      assert.match(thrown.message, /^the body-control protocol will not carry this frame: [a-z][A-Za-z]*$/)
+      for (const secret of LEAK_BEARING) {
+        assert.equal(thrown.message.includes(secret), false, thrown.message)
+      }
+      return true
+    })
+  }
+})
+
+test('there is no encoder that writes a frame unchecked', () => {
+  // The bypass this closes: a bare stringify wrote whatever it was handed, so a
+  // caller that skipped a builder put a frame on the wire that this module's own
+  // decoder refused.
+  assert.throws(() => encodeResponse({ protocol: 1, agentId: '/tmp/secret', error: 'timeout' }), /invalidField$/)
+  assert.throws(() => encodeRequest(request({ agentId: '/tmp/secret' })), /invalidField$/)
+  assert.throws(() => encodeRequest(request({ op: 'perceive' })), /unknownOperation$/)
+
+  // A value JSON cannot hold at all is malformed, and says only that.
+  assert.throws(() => encodeResponse(undefined), /malformedFrame$/)
+  assert.throws(() => encodeResponse({ get protocol () { throw new Error('/tmp/secret') } }), (thrown) => {
+    assert.equal(thrown.message.includes('/tmp/secret'), false, thrown.message)
+    return /malformedFrame$/.test(thrown.message)
+  })
+
+  // What it does accept is exactly what its decoder accepts, byte for byte.
+  const line = encodeRequest(request())
+  assert.equal(line, lineOf(request()))
+  assert.equal(decodeRequest(line).ok, true)
+})
+
+test('a member named twice is refused on the bytes, before anything is parsed', () => {
+  // JSON.parse keeps the last value and reports nothing, so after the parse there
+  // is nothing left to notice - and the two runtimes do not even lose it the same
+  // way: kotlinx-serialization refuses a repeated union discriminator while
+  // JSON.parse takes the second one, so one frame meant `handshake` to one reader
+  // and `status` to the other.
+  const duplicated = [
+    '{"op":"handshake","op":"status","protocol":1,"requestId":"req-1","agentId":"agent-alpha"}',
+    '{"op":"status","protocol":1,"protocol":1,"requestId":"req-1","agentId":"agent-alpha"}',
+    '{"op":"status","protocol":1,"requestId":"req-1","requestId":"req-2","agentId":"agent-alpha"}',
+    '{"op":"status","protocol":1,"requestId":"req-1","agentId":"agent-alpha","agentId":"agent-beta"}',
+    // Spelled with an escape, which is the same name to a parser: comparing the
+    // raw text rather than the resolved name would miss this one.
+    '{"\\u006fp":"handshake","op":"status","protocol":1,"requestId":"req-1","agentId":"agent-alpha"}'
+  ]
+  for (const line of duplicated) {
+    assert.deepEqual(decodeRequest(line), { ok: false, code: 'malformedFrame' }, line)
+  }
+
+  const responses = [
+    '{"op":"handshake","protocol":1,"requestId":"req-1","agentId":"agent-alpha","state":"ready","username":"abc","username":"loom_alpha"}',
+    '{"op":"handshake","protocol":1,"requestId":"req-1","agentId":"agent-alpha","state":"dead","state":"ready","username":"loom_alpha"}',
+    '{"op":"status","protocol":1,"requestId":"req-1","agentId":"agent-alpha","state":"ready","uptimeMs":10,"uptimeMs":20,"stateMs":5,"requestsHandled":1}',
+    '{"op":"status","protocol":1,"requestId":"req-1","agentId":"agent-alpha","state":"ready","uptimeMs":10,"stateMs":5,"stateMs":6,"requestsHandled":1}',
+    '{"op":"status","protocol":1,"requestId":"req-1","agentId":"agent-alpha","state":"ready","uptimeMs":10,"stateMs":5,"requestsHandled":1,"requestsHandled":2}',
+    '{"op":"shutdown","protocol":1,"requestId":"req-1","requestId":"req-1","agentId":"agent-alpha","state":"stopping"}',
+    '{"protocol":1,"agentId":"agent-alpha","error":"timeout","error":"malformedFrame"}'
+  ]
+  for (const line of responses) {
+    assert.deepEqual(decodeResponse(line), { ok: false, code: 'malformedFrame' }, line)
+  }
+
+  // And the scanner does not invent one. A brace, a colon or a quote inside a
+  // string value is not structure, and a name repeated at a *different* depth is
+  // not a duplicate - neither shape can occur in this generation's frames, which
+  // is exactly why the scanner has to be right about them rather than lucky.
+  assert.equal(decodeRequest('{"op":"status","protocol":1,"requestId":"req-1","agentId":"agent-alpha"}').ok, true)
+  const nested = '{"op":"status","protocol":1,"requestId":"req-1","agentId":"agent-alpha","x":{"op":"status"}}'
+  assert.deepEqual(decodeRequest(nested), { ok: false, code: 'invalidField', requestId: 'req-1' })
+  const quoted = '{"op":"status","protocol":1,"requestId":"req-1","agentId":"agent-alpha","x":"{\\"op\\": 1}"}'
+  assert.deepEqual(decodeRequest(quoted), { ok: false, code: 'invalidField', requestId: 'req-1' })
 })
 
 test('a refusal carries a code from the closed set and never free text', () => {
@@ -215,15 +398,18 @@ test('a response decoder refuses the frames a request decoder would accept', () 
 })
 
 test('every frame the encoder can produce fits well inside the frame bound', () => {
+  // Every field at its own bound at once. The counters are at MAX_COUNT rather
+  // than merely large because that is now the largest number the contract admits,
+  // which is what makes this the longest legal frame rather than a long one.
   const longest = statusReport({
     requestId: 'r'.repeat(MAX_ID_CHARS),
     agentId: 'a'.repeat(MAX_ID_CHARS),
     state: 'disconnected',
-    uptimeMs: Number.MAX_SAFE_INTEGER,
-    stateMs: Number.MAX_SAFE_INTEGER,
-    requestsHandled: Number.MAX_SAFE_INTEGER
+    uptimeMs: MAX_COUNT,
+    stateMs: MAX_COUNT,
+    requestsHandled: MAX_COUNT
   })
-  const bytes = Buffer.byteLength(`${encodeLine(longest)}\n`, 'utf8')
+  const bytes = Buffer.byteLength(`${encodeResponse(longest)}\n`, 'utf8')
   assert.ok(bytes < MAX_FRAME_BYTES, `the longest legal frame is ${bytes} bytes`)
   // The margin is the point of the number, so it is measured rather than asserted
   // loosely: a frame bound that a legal frame could approach is a bound that would

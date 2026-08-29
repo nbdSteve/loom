@@ -12,9 +12,10 @@
  * body process is alive, which lifecycle state it is in, and when to stop. The two
  * are siblings that share no vocabulary, and BodyControlBoundaryTest pins that this
  * package depends on nothing else in Loom at all - not the other contract, and not
- * any server API. What it does share is the canonical `dev.loom.contract.LoomJson`
- * configuration, imported where frames are actually encoded rather than here, since
- * one Json configuration for every Loom wire is one fewer thing that can drift.
+ * any server API. `BodyControlCodec.kt` therefore states this wire's Json
+ * configuration for itself rather than importing the canonical
+ * `dev.loom.contract.LoomJson` whose settings it copies exactly, and the shared
+ * fixtures round-tripping on both sides are what keep the two from drifting.
  *
  * Wire tagging is internal, as it is on the other contract: [BodyRequest] and
  * [BodyResponse] are tagged on `op` with the variant's fields inlined alongside, and
@@ -23,8 +24,16 @@
  * contract type: a frame the process could not decode has no operation to name.
  *
  * Every bound the schema states is re-checked here at decode, because nothing on
- * this wire is schema-validated at runtime - `minLength`, `maxLength`, `pattern` and
- * `minimum` are all rules a socket walks straight past.
+ * this wire is schema-validated at runtime - `minLength`, `maxLength`, `pattern`,
+ * `minimum` and `maximum` are all rules a socket walks straight past. Two of the
+ * schema's rules cannot be re-checked *here* at all, because they are facts about the
+ * bytes that any parse has already destroyed by the time a value reaches an `init`: a
+ * member named twice, and an explicit null. Those live in `BodyControlCodec.kt`, which
+ * is why nothing may decode one of these types except through the functions there.
+ *
+ * One rule is stated in neither place, because 2020-12 cannot express it: `stateMs`
+ * can never exceed `uptimeMs`, since a process starts in a state. Both codecs enforce
+ * it, and the conformance suites assert that they do.
  */
 @file:OptIn(ExperimentalSerializationApi::class)
 
@@ -107,12 +116,35 @@ private fun requireEnvelope(
     requireBoundedControlId("agentId", agentId)
 }
 
-/** Refuses a duration or a tally that could not have been measured. */
+/**
+ * The largest a duration or a tally on this wire may be, mirroring the schema's
+ * `maximum`.
+ *
+ * It is JavaScript's largest exactly-representable integer rather than `Long.MAX_VALUE`,
+ * because the other end of this wire is a Node process: a `Long` this side would encode
+ * happily is a number the Node codec cannot read back, so bounding at what the JVM can
+ * hold would make a frame legal to the contract and to one runtime and unreadable to
+ * the other. The narrower runtime's bound is the only one both sides can hold, and each
+ * binding states the same number for itself.
+ */
+const val MAX_CONTROL_COUNT: Long = 9_007_199_254_740_991L
+
+/**
+ * The fewest requests a status report may claim, mirroring the schema's `minimum`.
+ *
+ * Answering the status request is itself handling one, so a report of zero has
+ * miscounted its own answer.
+ */
+private const val MIN_REQUESTS_HANDLED = 1L
+
+/** Refuses a duration or a tally that could not have been measured, or read back. */
 private fun requireCount(
     field: String,
     value: Long,
 ) {
-    require(value >= 0) { "$field must be at or above zero, got $value" }
+    require(value in 0..MAX_CONTROL_COUNT) {
+        "$field must be 0..$MAX_CONTROL_COUNT, got $value"
+    }
 }
 
 /**
@@ -304,6 +336,12 @@ sealed interface BodyResponse {
      * Deliberately no position, health, hunger or inventory: those are perception,
      * and a control channel that reported them would be a second perception path
      * with no bound and no contract behind it.
+     *
+     * The three numbers are bounded together as well as one at a time, because two of
+     * the ways they can be nonsense are relations rather than ranges: a process starts
+     * in a state, so `stateMs` can never exceed `uptimeMs`, and answering this request
+     * is itself handling one, so a report of zero has miscounted its own answer. The
+     * schema states the second and cannot state the first, so both are stated here.
      */
     @Serializable
     @SerialName("status")
@@ -321,6 +359,12 @@ sealed interface BodyResponse {
             requireCount("uptimeMs", uptimeMs)
             requireCount("stateMs", stateMs)
             requireCount("requestsHandled", requestsHandled)
+            require(stateMs <= uptimeMs) {
+                "stateMs must be at or below uptimeMs, got $stateMs of $uptimeMs"
+            }
+            require(requestsHandled >= MIN_REQUESTS_HANDLED) {
+                "requestsHandled must be at or above $MIN_REQUESTS_HANDLED, got $requestsHandled"
+            }
         }
     }
 

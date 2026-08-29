@@ -23,7 +23,8 @@ const path = require('node:path')
 const {
   decodeRequest,
   decodeResponse,
-  encodeLine,
+  encodeRequest,
+  encodeResponse,
   handshakeAccepted,
   statusReport,
   shutdownAccepted,
@@ -101,11 +102,11 @@ test('every valid fixture decodes, and re-encodes to the same bytes', () => {
     if (directionOf(name) === 'request') {
       const decoded = decodeRequest(text)
       assert.equal(decoded.ok, true, `${name}: ${decoded.code}`)
-      assert.equal(encodeLine(decoded.request), text, `${name} did not round-trip`)
+      assert.equal(encodeRequest(decoded.request), text, `${name} did not round-trip`)
     } else {
       const decoded = decodeResponse(text)
       assert.equal(decoded.ok, true, `${name}: ${decoded.code}`)
-      assert.equal(encodeLine(rebuild(decoded.response)), text, `${name} did not round-trip`)
+      assert.equal(encodeResponse(rebuild(decoded.response)), text, `${name} did not round-trip`)
     }
   }
 })
@@ -134,10 +135,13 @@ test('a refused fixture is refused for the reason its name gives', () => {
     'response-shutdown-not-stopping.json': 'invalidField',
     'response-status-negative-uptime.json': 'invalidField',
     'response-status-missing-requests-handled.json': 'invalidField',
+    'response-status-count-too-large.json': 'invalidField',
+    'response-status-zero-requests-handled.json': 'invalidField',
     'response-handshake-short-username.json': 'invalidField',
     'error-unknown-code.json': 'invalidField',
     'error-free-text-code.json': 'invalidField',
-    'error-missing-agent-id.json': 'invalidField'
+    'error-missing-agent-id.json': 'invalidField',
+    'error-null-request-id.json': 'invalidField'
   }
   const present = fixtures('invalid').map(({ name }) => name)
   assert.deepEqual(Object.keys(reasons).sort(), present, 'a refusal fixture has no expected reason here')

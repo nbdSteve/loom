@@ -26,6 +26,13 @@
       "pattern": "^[A-Za-z0-9_]+$"
     },
 
+    "StatusCount": {
+      "description": "A millisecond duration or a tally, as a status report carries it. The upper bound is JavaScript's largest exactly-representable integer, not the widest integer either binding could hold: left unbounded above, this schema admitted a number the JVM binding encodes happily and the Node binding cannot read back, so a frame was valid to the contract and to one runtime and invalid to the other - and there was then no largest legal frame for the Node side's MAX_FRAME_BYTES margin to be measured against. Bounded to what the narrower runtime can represent is the only version of the bound both sides can hold. Each binding states the same number for itself, because nothing on this wire is schema-validated at runtime.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+
     "LifecycleState": {
       "description": "Where the body process is in its one life. Seven states and no gameplay: this says whether there is a player on the server and whether it is still usable, never what the player should do. 'connecting' is before the server has accepted the login; 'loggedIn' is after the login packet and before the first spawn; 'ready' is a spawned, live player; 'dead' is a player the server has killed, which the process reports and never respawns; 'disconnected' is a connection the server or the network ended; 'stopping' is a shutdown in progress; 'failed' is a client error the process could not continue from. 'loggedIn' and 'dead' are separate from 'ready' for a reason found in world: a dead identity reconnecting arrives on the death screen, so it reaches loggedIn and then dead without ever reaching ready.",
       "type": "string",
@@ -149,19 +156,17 @@
             "op": { "const": "status" },
             "state": { "$ref": "#/$defs/LifecycleState" },
             "uptimeMs": {
-              "description": "How long the process has been running.",
-              "type": "integer",
-              "minimum": 0
+              "$ref": "#/$defs/StatusCount",
+              "description": "How long the process has been running."
             },
             "stateMs": {
-              "description": "How long the process has been in the state it reports. Never larger than uptimeMs, since a process starts in a state.",
-              "type": "integer",
-              "minimum": 0
+              "$ref": "#/$defs/StatusCount",
+              "description": "How long the process has been in the state it reports. Never larger than uptimeMs, since a process starts in a state. Draft 2020-12 cannot compare one property with another, so that relation is enforced by both codecs and asserted semantically by the conformance suites rather than by this schema - which is why it is stated here as a rule and not merely as prose."
             },
             "requestsHandled": {
-              "description": "How many requests the process has answered, refusals included, counting this one. A controller comparing it with its own count learns whether anything was lost without the process having to log a request.",
-              "type": "integer",
-              "minimum": 0
+              "$ref": "#/$defs/StatusCount",
+              "minimum": 1,
+              "description": "How many requests the process has answered, refusals included, counting this one. At least one, because answering this status request is itself handling a request: a report of zero has miscounted its own answer. A controller comparing it with its own count learns whether anything was lost without the process having to log a request."
             }
           }
         },

@@ -38,8 +38,10 @@ than scanned, so it fails with `MODULE_NOT_FOUND`.
   contract and a future framing layer needs one place to read them from.
 - `test/protocol.test.js` - focused codec tests, including that the longest frame the
   encoder can produce fits well inside `MAX_FRAME_BYTES`, that an id is bounded in
-  code points rather than UTF-16 units, and that a refusal can only carry a code from
-  the closed set.
+  code points rather than UTF-16 units, that a refusal can only carry a code from
+  the closed set, that a builder refuses what its own decoder would refuse, that a
+  member named twice is refused on the bytes before anything is parsed, and that the
+  three status counts are bounded against each other as well as one at a time.
 - `test/conformance.test.js` - the shared corpus. Every fixture under
   `../contract/fixtures/body-control` is decoded, every valid one is re-encoded to
   the same bytes, every invalid one is refused, and each is refused for the reason
@@ -57,7 +59,7 @@ Three hand-written descriptions of one wire, none generated from the schema:
 | Description | Conformance test |
 | --- | --- |
 | `src/protocol.js` | `test/conformance.test.js` |
-| `../plugin/src/main/kotlin/dev/loom/bodycontrol/BodyControl.kt` | `BodyControlConformanceTest` |
+| `../plugin/src/main/kotlin/dev/loom/bodycontrol/` (`BodyControl.kt` + `BodyControlCodec.kt`) | `BodyControlConformanceTest` |
 | the schema | validated by the JVM test with a real JSON Schema validator |
 
 The fixtures are the only thing keeping them in step, which is the same discipline the
@@ -70,17 +72,70 @@ Fixtures are stored as compact JSON on one line with **no trailing newline**, an
 the exact key order both encoders emit - `op` first, since union tagging is internal.
 The round-trip tests compare bytes, so reformatting a fixture breaks them.
 
-## Two bounds worth knowing before changing anything
+## Five bounds worth knowing before changing anything
 
 **Every bound is re-checked at decode, because nothing on this wire is
 schema-validated at runtime.** `minLength`, `maxLength`, `pattern`, `minimum` and
 every `const` in the schema are rules a socket walks straight past. Each runtime
 states each bound once, for itself, and the fixtures prove the two statements agree.
 
-**A refusal's `error` is a closed enum, never a message.** This is the one place the
-body-control protocol is deliberately stricter than the cognition wire's free-text
-refusal: an exception string, a file path, a machine name or a token structurally
-cannot reach a controller or a log through a field that can only hold one of eleven
-words. `refusal()` coerces a code it does not recognise to `malformedFrame` rather
-than passing it through, and both suites sweep a path, a host name and a transport
-error string against that.
+**A frame is never encoded unchecked, so what a builder writes is what a decoder would
+accept.** There is no `encodeLine`: `encodeRequest` and `encodeResponse` feed the line
+they produced back through their own decoder and throw
+`the body-control protocol will not carry this frame: <code>` if it comes back refused,
+and all four builders route through the same check. The throw carries only the
+closed-set code, never the frame. The JVM half needs no equivalent, because there a
+frame is a type: every variant's `init` refuses the same bounds, so a frame that cannot
+be encoded cannot be constructed either.
+
+**Nothing that can hold a leak reaches the wire, and two separate rules are what make
+that true.** The first is that a refusal's `error` is a closed enum, never a message -
+the one place this protocol is deliberately stricter than the cognition wire's
+free-text refusal, since an exception string, a file path, a machine name or a token
+structurally cannot pass through a field that can only hold one of eleven words.
+`refusal()` coerces a code it does not recognise to `malformedFrame` rather than passing
+it through.
+The second is that **every id is validated, in a built frame as well as in a decoded
+one**, because a `requestId` or an `agentId` is echoed back into a frame and written
+into logs. `ControlId` is `^[A-Za-z0-9._:-]+$`, 1 to 64 code points, so what the bound
+rules out is a separator, whitespace, a quote, a newline and free text - which is what
+keeps a POSIX or Windows path, a credential path, and a transport error quoting an
+address out of anything that gets written down.
+It is deliberately **not** "anything that resembles a machine": a dotted,
+whitespace-free token such as `build-host-07.internal.example` **is a legal id**, since
+that is the shape an ordinary agent name takes, and narrowing the pattern to refuse one
+would refuse legitimate names. Both suites sweep the five illegal shapes through every
+id field of every builder, and both pin the dotted token as legal so the bound cannot
+be quietly narrowed.
+
+**Two of the schema's rules are facts about the bytes, so neither runtime can check
+them from a decoded value.** A **member named twice** never reaches JSON's data model
+at all - a parse keeps one of the two values, drops the other, and reports nothing - so
+a controller and a body process reading the same bytes could act on different agents.
+An **explicit null** is worse, because it decodes to something plausible: `requestId`
+is the one optional field on this wire, so `"requestId":null` arrives as an *absent*
+field and a refusal naming a null request became indistinguishable from one naming no
+request. Both are therefore checked on the raw line before it is parsed, or on the
+parse tree before it is decoded: `namesAMemberTwice` inside `decodeRequest` and
+`decodeResponse` here, and `BodyControlCodec.kt`'s `decodeBodyRequest` /
+`decodeBodyResponse` / `decodeBodyError` on the JVM - which is why nothing there may
+call `decodeFromString` on one of these types directly. Neither refusal repeats a byte
+of the frame, since a member name and a field value are both peer data.
+Only one of the two can be a fixture. A null is a value the JSON Schema data model
+has, so `invalid/error-null-request-id.json` is refused by the schema and by both
+decoders like any other invalid case. A duplicate never reaches that model at all, and
+the JVM suite asserts the schema refuses every file under `invalid`, so a duplicate
+fixture would fail that sweep: it is a codec test on both sides by necessity.
+
+**A status count is bounded above at 9007199254740991, which is JavaScript's largest
+exactly-representable integer and not the JVM's.** The other end of this wire is a Node
+process, so a `Long` the JVM would encode happily is a number this codec cannot read
+back: bounding at what the JVM can hold would make a frame legal to the contract and to
+one runtime and unreadable to the other. The narrower runtime's bound is the only one
+both sides can hold, and each binding states the same number for itself.
+Two of the three counts are also bounded *against each other* rather than by a range: a
+process starts in a state, so `stateMs` can never exceed `uptimeMs`, and answering the
+status request is itself handling one, so `requestsHandled` of zero has miscounted its
+own answer. Draft 2020-12 cannot compare two properties, so the first is stated in the
+schema as prose and enforced by both codecs; equality stays legal, since a process in
+its first state has been there for its whole life.
