@@ -137,6 +137,7 @@ test('a refused fixture is refused for the reason its name gives', () => {
     'response-status-missing-requests-handled.json': 'invalidField',
     'response-status-count-too-large.json': 'invalidField',
     'response-status-zero-requests-handled.json': 'invalidField',
+    'response-status-fractional-count.json': 'invalidField',
     'response-handshake-short-username.json': 'invalidField',
     'error-unknown-code.json': 'invalidField',
     'error-free-text-code.json': 'invalidField',

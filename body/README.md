@@ -72,7 +72,7 @@ Fixtures are stored as compact JSON on one line with **no trailing newline**, an
 the exact key order both encoders emit - `op` first, since union tagging is internal.
 The round-trip tests compare bytes, so reformatting a fixture breaks them.
 
-## Five bounds worth knowing before changing anything
+## Six bounds worth knowing before changing anything
 
 **Every bound is re-checked at decode, because nothing on this wire is
 schema-validated at runtime.** `minLength`, `maxLength`, `pattern`, `minimum` and
@@ -139,3 +139,33 @@ status request is itself handling one, so `requestsHandled` of zero has miscount
 own answer. Draft 2020-12 cannot compare two properties, so the first is stated in the
 schema as prose and enforced by both codecs; equality stays legal, since a process in
 its first state has been there for its whole life.
+
+**A whole number is a value and not a spelling, and that is a bound on how a *literal*
+may be written rather than on what it may say.** To JSON Schema 2020-12 and to
+`JSON.parse` alike, an `integer` is any number whose fractional part is zero, so `1`,
+`1.0`, `1.00` and `1e0` are four spellings of one protocol generation and `1e3` is a
+thousand milliseconds. kotlinx-serialization reads an `Int` or a `Long` from the raw
+literal *text* instead, so it accepted the exponent spellings and refused the
+decimal-point ones - a frame legal to the contract and readable by one runtime and
+unreadable by the other, on a wire whose whole purpose is that the two agree.
+`IntegralNumbers.kt` is the JVM's statement of the schema's rule, reached through a
+file-level `UseSerializers` so that every number on this wire inherits it and a numeric
+field added later cannot forget it. Encoding is untouched, which is what keeps the valid
+fixtures round-tripping byte-for-byte - and is also why a zero-fraction frame **cannot**
+be a valid fixture, for the reason a duplicate member cannot be one: `{"protocol":1.0}`
+re-encodes to `{"protocol":1}`, so it would fail the round-trip sweep. The parity is
+therefore pinned in code on both sides, and the JVM suite asserts the *schema's* verdict
+on the same bytes so the two readings are proven equal rather than asserted to be. A
+*fractional* value has no such problem and is an ordinary shared case,
+`invalid/response-status-fractional-count.json`.
+Two things are still refused. A fraction, however it is spelled, since `1.5e0` is no
+more a count than `1.5` is. And a literal whose cost is its point: `1e2000000000` is
+twelve characters asking for a two-billion-digit number, which `BigDecimal` parses
+cheaply and would only materialise when asked for its integer value, so the JVM measures
+the integer digits from the scale first and refuses before building anything. A
+character bound alone would not catch that. Node needs no equivalent, because
+`JSON.parse` answers a long literal with a rounded double rather than an exact value.
+That rounding is the one residual: `9007199254740991.4` is fractional to the schema and
+refused by the JVM, and Node sees a whole number by the time the codec runs. The JVM is
+aligned with the schema rather than with the rounding, so the stricter of the two
+readings is the one a third party writing a frame by hand meets.

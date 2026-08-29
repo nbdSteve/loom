@@ -11,12 +11,15 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.time.Duration
 import kotlin.io.path.name
 import kotlin.io.path.readText
 import kotlin.streams.toList
@@ -413,6 +416,176 @@ class BodyControlConformanceTest {
         )
     }
 
+    /**
+     * A whole number is a whole number however the frame spells it.
+     *
+     * To the schema and to `JSON.parse` an integer is any number with a zero fractional
+     * part, so `1.0` and `1e0` are two spellings of `1` and the Node binding reads both.
+     * kotlinx reads the raw literal, so it took the exponent spellings and refused the
+     * decimal-point ones - a frame legal to the contract and readable by one runtime and
+     * not the other, which is the one thing three hand-written bindings of one wire exist
+     * to prevent. Every spelling below is accepted by the schema, so this case is the JVM
+     * half of an agreement the fixtures cannot state: a valid fixture must re-encode to
+     * its own bytes, and `{"protocol":1.0}` re-encodes to `{"protocol":1}`.
+     */
+    @Test
+    fun `a whole number is read the same however it is spelled`() {
+        val spellings =
+            mapOf(
+                "1" to "the plain spelling both runtimes always read",
+                "1.0" to "a zero fraction is an integer to the schema",
+                "1.00" to "and stays one however many zeroes follow",
+                "1e0" to "an exponent form kotlinx already happened to read",
+                "1E0" to "whose exponent marker may be either case",
+                "0.1e1" to "a fraction the exponent makes whole again",
+            )
+        for ((literal, why) in spellings) {
+            val line = handshakeFrameWithProtocol(literal)
+            assertSchemaAccepts("BodyRequest", line, "protocol $literal: $why")
+            assertEquals(BODY_CONTROL_PROTOCOL_VERSION, decodeBodyRequest(line).protocol, "protocol $literal: $why")
+        }
+
+        val statusLine = statusFrameWithCounts("1e3", "1.0", "2.0e0")
+        assertSchemaAccepts("BodyResponse", statusLine, "three counts, three spellings")
+        val counts = decodeBodyResponse(statusLine) as BodyResponse.StatusReport
+        assertEquals(1000L, counts.uptimeMs, "an exponent spelling reaches the value it names")
+        assertEquals(1L, counts.stateMs, "and so does a decimal-point one")
+        assertEquals(2L, counts.requestsHandled, "and so does the two together")
+    }
+
+    /**
+     * A number with a fraction left in it is refused, whatever it is spelled like.
+     *
+     * This is the half of the alignment that must not slip: reading `1.5` as `1` would
+     * make the JVM *looser* than the schema rather than equal to it, and a `requestsHandled`
+     * that had been rounded is a tally no run could trust. The refusal is by exact
+     * integrality rather than by looking for a `.`, which is why `1.5e0` and `15e-1` are
+     * classified opposite ways here.
+     */
+    @Test
+    fun `a fraction is refused however it is spelled`() {
+        val fractional = listOf("1.5", "1.5e0", "0.5", "1.0000001", "15e-1")
+        for (literal in fractional) {
+            val line = handshakeFrameWithProtocol(literal)
+            assertSchemaRefuses("BodyRequest", line, "protocol $literal is not a whole number")
+            assertThrows<IllegalArgumentException>("protocol $literal is not a whole number") {
+                decodeBodyRequest(line)
+            }
+        }
+
+        val fractionalCount = statusFrameWithCounts("10", "5.5", "1")
+        assertSchemaRefuses("BodyResponse", fractionalCount, "a count with a fraction left in it")
+        assertThrows<IllegalArgumentException>("a count with a fraction left in it is not a count") {
+            decodeBodyResponse(fractionalCount)
+        }
+
+        val whole = decodeBodyResponse(statusFrameWithCounts("20e-1", "1", "1"))
+        assertEquals(
+            2L,
+            (whole as BodyResponse.StatusReport).uptimeMs,
+            "a negative exponent is refused for 15e-1 and accepted for 20e-1, since the test is the fraction",
+        )
+    }
+
+    /**
+     * A literal whose whole purpose is to be expensive is refused before it is built.
+     *
+     * `1e2000000000` is twelve characters, so no length bound can catch it: `BigDecimal`
+     * stores it as an unscaled `1` and a scale of minus two billion, and materialises the
+     * two billion digits only when something asks for the integer value. The guard is
+     * therefore on the integer-digit count, taken from the scale, and a regression that
+     * removed it would not fail slowly - it would exhaust the heap - so the assertion is
+     * preemptively timed the way the cognition transport's drip test is.
+     */
+    @Test
+    fun `a number cannot ask for more than its literal spells`() {
+        assertTimeoutPreemptively(NUMBER_PATIENCE) {
+            val amplifying = listOf("1e2000000000", "1e2147483647", "-1e2000000000", "1e999999999")
+            for (literal in amplifying) {
+                assertThrows<IllegalArgumentException>("$literal asks for more digits than this wire will build") {
+                    decodeBodyRequest(handshakeFrameWithProtocol(literal))
+                }
+            }
+            assertThrows<IllegalArgumentException>("a count is guarded by the same reading") {
+                decodeBodyResponse(statusFrameWithCounts("1e2000000000", "0", "1"))
+            }
+
+            // Directly, because kotlinx would refuse these literals for its own reasons
+            // too: the guard is what makes the refusal cheap rather than fatal, and only
+            // the parser it guards can say so.
+            assertNull(integralLongOrNull("1e2000000000"), "a two-billion-digit count is never built")
+            assertNull(integralIntOrNull("1e2000000000"), "nor a two-billion-digit protocol")
+            assertNull(integralLongOrNull("1".repeat(64)), "nor a literal longer than this wire reads")
+            assertEquals(1L, integralLongOrNull("1.0"), "while an ordinary integral spelling still reads")
+        }
+    }
+
+    /**
+     * A value past what the field holds is still refused, and so is a quoted number.
+     *
+     * Widening how a number may be *spelled* must not widen what it may *be*. The first
+     * two cases reach the field's own bound by a spelling that hides it, so a reader
+     * cannot tell the bound was met by looking for sixteen digits; the third is the
+     * type rule this alignment could most easily have lost, since `"1"` is a string and
+     * a string is not a number in any spelling.
+     */
+    @Test
+    fun `a spelling cannot smuggle a value the field cannot hold`() {
+        assertThrows<IllegalArgumentException>("one past the shared maximum is over it, spelled either way") {
+            decodeBodyResponse(statusFrameWithCounts("9.007199254740992e15", "0", "1"))
+        }
+
+        assertThrows<IllegalArgumentException>("a whole number that is not this generation is still refused") {
+            decodeBodyRequest(handshakeFrameWithProtocol("2.0"))
+        }
+
+        for (quoted in listOf("\"1\"", "\"1.0\"")) {
+            assertThrows<IllegalArgumentException>("$quoted is a string, and a string is not a number") {
+                decodeBodyRequest(handshakeFrameWithProtocol(quoted))
+            }
+        }
+
+        assertEquals(
+            MAX_CONTROL_COUNT,
+            (decodeBodyResponse(statusFrameWithCounts("9.007199254740991e15", "0", "1")) as BodyResponse.StatusReport)
+                .uptimeMs,
+            "the bound itself is reachable by an exponent spelling",
+        )
+    }
+
+    /** Asserts the schema itself accepts the line, which is the other half of parity. */
+    private fun assertSchemaAccepts(
+        def: String,
+        line: String,
+        why: String,
+    ) {
+        val messages = schemaFor(def).validate(line, InputFormat.JSON)
+        assertTrue(messages.isEmpty(), "the schema refused a line it should accept ($why): $messages")
+    }
+
+    /** Asserts the schema itself refuses the line, so the JVM is equal to it and not looser. */
+    private fun assertSchemaRefuses(
+        def: String,
+        line: String,
+        why: String,
+    ) {
+        val messages = schemaFor(def).validate(line, InputFormat.JSON)
+        assertFalse(messages.isEmpty(), "the schema accepted a line it should refuse ($why)")
+    }
+
+    /** A handshake frame whose `protocol` carries the given literal verbatim. */
+    private fun handshakeFrameWithProtocol(literal: String): String =
+        """{"op":"handshake","protocol":$literal,"requestId":"req-1","agentId":"agent-alpha"}"""
+
+    /** A status report frame whose three counts carry the given literals verbatim. */
+    private fun statusFrameWithCounts(
+        uptimeMs: String,
+        stateMs: String,
+        requestsHandled: String,
+    ): String =
+        """{"op":"status","protocol":1,"requestId":"req-2","agentId":"agent-alpha","state":"ready",""" +
+            """"uptimeMs":$uptimeMs,"stateMs":$stateMs,"requestsHandled":$requestsHandled}"""
+
     /** A [BodyResponse.StatusReport] that is otherwise canonical, for the count cases above. */
     private fun statusReport(
         uptimeMs: Long,
@@ -440,5 +613,15 @@ class BodyControlConformanceTest {
     private companion object {
         /** The schema's `maxLength` for an id, restated so the case above can reach the bound. */
         const val MAX_ID_CHARS = 64
+
+        /**
+         * How long a refused numeric literal may take, generously.
+         *
+         * Preemptive, because a regression that dropped the integer-digit guard would not
+         * fail slowly - it would try to build a two-billion-digit number and exhaust the
+         * heap, hanging the suite instead of failing it. The same reasoning as the
+         * cognition transport's drip test.
+         */
+        val NUMBER_PATIENCE: Duration = Duration.ofSeconds(10)
     }
 }

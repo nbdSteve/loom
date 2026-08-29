@@ -6,7 +6,7 @@
 
   "$defs": {
     "ProtocolVersion": {
-      "description": "The protocol generation the frame is written in. Present on every frame in both directions, and checked before anything else is read, so a controller and a body process that disagree find out on the first frame rather than by misreading a field. There is exactly one generation today; a frame naming any other is refused with unsupportedProtocol rather than interpreted.",
+      "description": "The protocol generation the frame is written in. Present on every frame in both directions, and checked before anything else is read, so a controller and a body process that disagree find out on the first frame rather than by misreading a field. There is exactly one generation today; a frame naming any other is refused with unsupportedProtocol rather than interpreted. The const is a number rather than a spelling, so 1, 1.0 and 1e0 all name this generation: to this schema and to JSON.parse an integer is any number whose fractional part is zero. Both bindings therefore read every integral spelling and refuse every fractional one, which is a rule neither serialization library states on its own.",
       "const": 1
     },
 
@@ -27,7 +27,7 @@
     },
 
     "StatusCount": {
-      "description": "A millisecond duration or a tally, as a status report carries it. The upper bound is JavaScript's largest exactly-representable integer, not the widest integer either binding could hold: left unbounded above, this schema admitted a number the JVM binding encodes happily and the Node binding cannot read back, so a frame was valid to the contract and to one runtime and invalid to the other - and there was then no largest legal frame for the Node side's MAX_FRAME_BYTES margin to be measured against. Bounded to what the narrower runtime can represent is the only version of the bound both sides can hold. Each binding states the same number for itself, because nothing on this wire is schema-validated at runtime.",
+      "description": "A millisecond duration or a tally, as a status report carries it. The upper bound is JavaScript's largest exactly-representable integer, not the widest integer either binding could hold: left unbounded above, this schema admitted a number the JVM binding encodes happily and the Node binding cannot read back, so a frame was valid to the contract and to one runtime and invalid to the other - and there was then no largest legal frame for the Node side's MAX_FRAME_BYTES margin to be measured against. Bounded to what the narrower runtime can represent is the only version of the bound both sides can hold. Each binding states the same number for itself, because nothing on this wire is schema-validated at runtime. The type is a number's value and not its spelling, as with ProtocolVersion above: 1000 and 1e3 are the same count, while 5.5 is no count at all however it is written.",
       "type": "integer",
       "minimum": 0,
       "maximum": 9007199254740991

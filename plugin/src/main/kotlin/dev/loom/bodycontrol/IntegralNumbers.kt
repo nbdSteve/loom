@@ -1,0 +1,142 @@
+/*
+ * How this wire reads a whole number, which is not how kotlinx-serialization reads one.
+ *
+ * JSON Schema 2020-12 defines `integer` as any number whose fractional part is zero,
+ * so `1`, `1.0`, `1e0` and `1.00e2` are four spellings of two integers and the schema
+ * accepts all four. `JSON.parse` agrees, so the Node binding does too. kotlinx decodes
+ * an `Int` or a `Long` from the raw literal *text*, so it accepts the exponent
+ * spellings and refuses the decimal-point ones - which made a frame that is legal to
+ * the contract and readable by one runtime unreadable by the other, on a wire whose
+ * whole purpose is that the two agree. The divergence failed safe and no encoder on
+ * either side can produce it, which is why it was a low-severity parity defect rather
+ * than a live bug, but a third party writing a schema-legal frame by hand would have
+ * met it.
+ *
+ * So the serializers below decode the schema's definition rather than kotlinx's. They
+ * are reached through `@file:UseSerializers` in `BodyControl.kt`, which applies them to
+ * every `Int` and `Long` property on this wire at once - deliberately, so a numeric
+ * field added later inherits the contract's own reading instead of the library's.
+ *
+ * Encoding is untouched: `encodeInt`/`encodeLong` write bare digits exactly as before,
+ * which is what keeps the valid fixtures round-tripping byte-for-byte.
+ *
+ * Three things are still refused, and the third is the reason this file does its own
+ * arithmetic instead of calling `BigDecimal.toBigIntegerExact` and hoping:
+ *
+ *  - **A fractional value**, whatever it is spelled like. `1.5` is not an integer to
+ *    the schema and is not one here.
+ *  - **A value outside what the field can hold**, which is the ordinary range check the
+ *    types already state; this file only has to get the literal as far as a `Long`.
+ *  - **A literal whose cost is its point.** `1e2000000000` is twelve characters that
+ *    ask for a two-billion-digit number: `BigDecimal` parses it happily, storing an
+ *    unscaled `1` and a scale of `-2000000000`, and only *materialises* the digits when
+ *    something asks for the integer value. So the number of integer digits is measured
+ *    from the scale first and the value is materialised only once it is known to be
+ *    affordable. The measurement is done in `Long` arithmetic because `precision -
+ *    scale` overflows `Int` for exactly the literals worth refusing.
+ *
+ * The one place this leaves the two runtimes apart is narrower than the one it closes,
+ * and it is the schema that decides it. `9007199254740991.4` reaches `JSON.parse` as a
+ * double, rounds to a whole number, and is accepted by Node; it is fractional to the
+ * schema, and so it is refused here. Aligning with the schema rather than with the
+ * rounding is the whole point, and `body/README.md` records the residual.
+ */
+package dev.loom.bodycontrol
+
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonPrimitive
+import java.math.BigDecimal
+import java.math.BigInteger
+
+/**
+ * The longest numeric literal this wire will look at.
+ *
+ * The largest legal value on it is sixteen digits, and this admits twice that: a sign,
+ * a full mantissa with a decimal point, and an exponent. Past it a literal is not a
+ * peer spelling a number a different way but a line asking to be expensive, and the
+ * bound is applied before anything parses it. Node has no equivalent bound and does
+ * not need one, since `JSON.parse` answers a long literal with a rounded double rather
+ * than with an exact value.
+ */
+private const val MAX_NUMBER_LITERAL_CHARS = 32
+
+/**
+ * The most integer digits a value on this wire may have before it is materialised.
+ *
+ * Twenty, which is one more than a `Long` can hold, so a value that overflows the
+ * field is materialised and refused by the field's own range check with the field's own
+ * message, while a value whose digit count is absurd is refused here without ever being
+ * built. See the file header for why the arithmetic is done in `Long`.
+ */
+private const val MAX_INTEGER_DIGITS = 20L
+
+/** Said when a number is not a whole one this wire can hold; carries nothing from it. */
+private const val NOT_AN_INTEGER =
+    "a body-control frame carries a number that is not a whole number this wire can hold"
+
+/**
+ * The exact integer the literal spells, or null when it does not spell one affordably.
+ *
+ * Integrality is decided by [BigDecimal.toBigIntegerExact], which is the schema's own
+ * rule rather than a rounding: it throws for a nonzero fractional part however the
+ * value is written, so `1.0` and `1e0` pass and `1.5` and `1.5e0` do not.
+ */
+private fun integralOrNull(literal: String): BigInteger? {
+    if (literal.length > MAX_NUMBER_LITERAL_CHARS) return null
+    val decimal = runCatching { BigDecimal(literal) }.getOrNull()
+    return decimal
+        ?.takeIf { it.precision().toLong() - it.scale().toLong() <= MAX_INTEGER_DIGITS }
+        ?.let { runCatching { it.toBigIntegerExact() }.getOrNull() }
+}
+
+/** The literal a decoder is sitting on, or null when it is not an unquoted number. */
+private fun numberLiteral(decoder: Decoder): String? {
+    val primitive = (decoder as? JsonDecoder)?.decodeJsonElement() as? JsonPrimitive
+    return primitive?.takeIf { !it.isString }?.content
+}
+
+/** The `Long` the literal spells, whatever integral spelling it uses. */
+internal fun integralLongOrNull(literal: String): Long? =
+    integralOrNull(literal)?.let { runCatching { it.longValueExact() }.getOrNull() }
+
+/** The `Int` the literal spells, whatever integral spelling it uses. */
+internal fun integralIntOrNull(literal: String): Int? =
+    integralOrNull(literal)?.let { runCatching { it.intValueExact() }.getOrNull() }
+
+/** Reads a `Long` the way the schema reads an integer. Writes it as bare digits. */
+internal object IntegralLong : KSerializer<Long> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("dev.loom.bodycontrol.IntegralLong", PrimitiveKind.LONG)
+
+    override fun serialize(
+        encoder: Encoder,
+        value: Long,
+    ) = encoder.encodeLong(value)
+
+    override fun deserialize(decoder: Decoder): Long {
+        val value = numberLiteral(decoder)?.let { integralLongOrNull(it) }
+        return requireNotNull(value) { NOT_AN_INTEGER }
+    }
+}
+
+/** Reads an `Int` the way the schema reads an integer. Writes it as bare digits. */
+internal object IntegralInt : KSerializer<Int> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("dev.loom.bodycontrol.IntegralInt", PrimitiveKind.INT)
+
+    override fun serialize(
+        encoder: Encoder,
+        value: Int,
+    ) = encoder.encodeInt(value)
+
+    override fun deserialize(decoder: Decoder): Int {
+        val value = numberLiteral(decoder)?.let { integralIntOrNull(it) }
+        return requireNotNull(value) { NOT_AN_INTEGER }
+    }
+}

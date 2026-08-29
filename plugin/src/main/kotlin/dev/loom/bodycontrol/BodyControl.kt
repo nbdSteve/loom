@@ -34,14 +34,25 @@
  * One rule is stated in neither place, because 2020-12 cannot express it: `stateMs`
  * can never exceed `uptimeMs`, since a process starts in a state. Both codecs enforce
  * it, and the conformance suites assert that they do.
+ *
+ * A third rule is stated in neither place either, and it is about how a number is
+ * *spelled* rather than about what it is. To the schema and to `JSON.parse`, an integer
+ * is any number with a zero fractional part, so `1.0` and `1e0` are `1`; kotlinx reads
+ * the raw literal and would refuse the first. `IntegralNumbers.kt` is the whole of that
+ * rule and is reached through the file-level `UseSerializers` below, which applies it to
+ * every `Int` and `Long` on this wire at once - so a numeric field added here later
+ * inherits the contract's reading rather than the library's, without having to remember
+ * an annotation.
  */
 @file:OptIn(ExperimentalSerializationApi::class)
+@file:UseSerializers(IntegralInt::class, IntegralLong::class)
 
 package dev.loom.bodycontrol
 
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.UseSerializers
 import kotlinx.serialization.json.JsonClassDiscriminator
 
 /**

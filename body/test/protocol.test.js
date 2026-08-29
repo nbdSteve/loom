@@ -416,3 +416,48 @@ test('every frame the encoder can produce fits well inside the frame bound', () 
   // start refusing legal traffic the first time a field grew.
   assert.ok(bytes * 20 < MAX_FRAME_BYTES, `only ${bytes} bytes of ${MAX_FRAME_BYTES}`)
 })
+
+test('a whole number is read the same however the frame spells it', () => {
+  // The other half of the JVM's parity case. To JSON Schema an integer is any
+  // number with a zero fractional part, so `1.0` and `1e0` are spellings of `1`
+  // and this decoder reads them because `JSON.parse` does. Written as raw text
+  // rather than through `lineOf`, since `JSON.stringify` cannot produce them -
+  // which is also why no valid fixture can carry one, and why this has to be a
+  // codec test on both sides.
+  for (const literal of ['1', '1.0', '1.00', '1e0', '1E0', '0.1e1']) {
+    const line = `{"op":"handshake","protocol":${literal},"requestId":"req-1","agentId":"${AGENT}"}`
+    assert.equal(decodeRequest(line).ok, true, `protocol ${literal}`)
+  }
+
+  const counts = `{"op":"status","protocol":1,"requestId":"req-2","agentId":"${AGENT}",` +
+    '"state":"ready","uptimeMs":1e3,"stateMs":1.0,"requestsHandled":2.0e0}'
+  const report = decodeResponse(counts)
+  assert.equal(report.ok, true, report.code)
+  assert.equal(report.response.uptimeMs, 1000)
+  assert.equal(report.response.stateMs, 1)
+  assert.equal(report.response.requestsHandled, 2)
+})
+
+test('a fraction is refused however the frame spells it', () => {
+  // Accepting the spellings above must not become accepting the values below: a
+  // `requestsHandled` that had been rounded is a tally no run could trust.
+  for (const literal of ['1.5', '1.5e0', '0.5', '15e-1']) {
+    const line = `{"op":"handshake","protocol":${literal},"requestId":"req-1","agentId":"${AGENT}"}`
+    assert.equal(decodeRequest(line).code, 'unsupportedProtocol', `protocol ${literal}`)
+  }
+
+  const fractional = `{"op":"status","protocol":1,"requestId":"req-2","agentId":"${AGENT}",` +
+    '"state":"ready","uptimeMs":10.5,"stateMs":5,"requestsHandled":1}'
+  assert.equal(decodeResponse(fractional).code, 'invalidField')
+
+  // One residual, stated rather than fixed. `JSON.parse` rounds a literal past
+  // the safe-integer range to a double, so a fraction beyond the seventeenth
+  // digit is gone before this codec ever sees the number: the schema refuses
+  // that frame and this decoder cannot. Narrowing here would mean re-reading the
+  // raw text for a case no encoder produces, and the JVM is aligned with the
+  // schema, so the wire's stricter reading is the one a peer meets.
+  const rounded = `{"op":"status","protocol":1,"requestId":"req-2","agentId":"${AGENT}",` +
+    `"state":"ready","uptimeMs":${MAX_COUNT}.4,"stateMs":5,"requestsHandled":1}`
+  assert.equal(decodeResponse(rounded).ok, true, 'the rounding happens in JSON.parse, not here')
+  assert.equal(decodeResponse(rounded).response.uptimeMs, MAX_COUNT)
+})
