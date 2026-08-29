@@ -8,7 +8,11 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -552,6 +556,69 @@ class BodyControlConformanceTest {
             "the bound itself is reachable by an exponent spelling",
         )
     }
+
+    /**
+     * Every spelling in the shared corpus reads here exactly as the schema reads it.
+     *
+     * The two lists above are this suite's own, and `body/test/protocol.test.js` has its
+     * own - which is how two parity defects shipped inside the commits written to remove
+     * them: neither list held a literal the other runtime disagreed about, so each proved
+     * itself against itself. `contract/fixtures/body-control/numeric-spellings.json` is one
+     * list of frames both suites sweep, over the same bytes, against the same stated
+     * verdict and value. It is not a fixture, and deliberately not under `valid` or
+     * `invalid`, for the reason the header of the accepting test above gives: a valid
+     * fixture must re-encode to its own bytes, and `{"protocol":1.0}` re-encodes to
+     * `{"protocol":1}`.
+     *
+     * The schema's verdict is measured here with the real validator rather than trusted
+     * from the corpus, so a case whose `accepted` is wrong fails this test instead of
+     * quietly teaching both runtimes the same mistake.
+     */
+    @Test
+    fun `every shared numeric spelling is read the way the schema reads it`() {
+        val corpus =
+            Json.parseToJsonElement(
+                fixtureRoot.resolve("fixtures").resolve("body-control").resolve("numeric-spellings.json").readText(),
+            ).jsonObject
+        val cases = corpus["cases"]!!.jsonArray
+        assertTrue(cases.isNotEmpty(), "the shared numeric corpus states no cases")
+        for (element in cases) {
+            val case = element.jsonObject
+            val why = case["why"]!!.jsonPrimitive.content
+            val line = case["line"]!!.jsonPrimitive.content
+            val request = case["direction"]!!.jsonPrimitive.content == "request"
+            val def = if (request) "BodyRequest" else "BodyResponse"
+            val field = case["field"]!!.jsonPrimitive.content
+            val accepted = case["accepted"]!!.jsonPrimitive.boolean
+            // A validator reads the bytes through a parser that rounds, so a fine enough
+            // fraction reaches it as a whole number and it accepts what the schema's own
+            // reading refuses. The corpus states that where it happens, and the sweep
+            // measures it rather than being weakened by it - the decoder still refuses.
+            if (case["validatorAccepts"]?.jsonPrimitive?.boolean ?: accepted) {
+                assertSchemaAccepts(def, line, why)
+            } else {
+                assertSchemaRefuses(def, line, why)
+            }
+            if (accepted) {
+                assertEquals(case["value"]!!.jsonPrimitive.long, numberIn(line, field), why)
+            } else {
+                assertThrows<IllegalArgumentException>(why) {
+                    if (request) decodeBodyRequest(line) else decodeBodyResponse(line)
+                }
+            }
+        }
+    }
+
+    /** The value the named field of a corpus frame decodes to, through the real decoders. */
+    private fun numberIn(
+        line: String,
+        field: String,
+    ): Long =
+        when (field) {
+            "protocol" -> decodeBodyRequest(line).protocol.toLong()
+            "uptimeMs" -> (decodeBodyResponse(line) as BodyResponse.StatusReport).uptimeMs
+            else -> throw AssertionError("the shared numeric corpus names a field this suite cannot read: $field")
+        }
 
     /** Asserts the schema itself accepts the line, which is the other half of parity. */
     private fun assertSchemaAccepts(

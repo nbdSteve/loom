@@ -153,6 +153,29 @@ test('a refused fixture is refused for the reason its name gives', () => {
   }
 })
 
+test('every shared numeric spelling is read the way the schema reads it', () => {
+  // The one thing the fixtures cannot state, and the reason it is stated here: a
+  // valid fixture must re-encode to its own bytes, and `{"protocol":1.0}` re-encodes
+  // to `{"protocol":1}`. So the spellings live in a list of their own beside the
+  // fixtures, and the JVM suite sweeps the same bytes - against the real schema
+  // validator as well as its own decoder. Each runtime proving itself against its own
+  // list is what let two parity defects ship: neither list held a literal the other
+  // one disagreed about.
+  const { cases } = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'numeric-spellings.json'), 'utf8'))
+  assert.ok(cases.length > 0, 'the shared numeric corpus is empty')
+  for (const { why, direction, field, line, accepted, value } of cases) {
+    const decoded = direction === 'request' ? decodeRequest(line) : decodeResponse(line)
+    assert.equal(decoded.ok, accepted, `${why}: ${line}`)
+    if (accepted) {
+      const frame = direction === 'request' ? decoded.request : decoded.response
+      // `===` rather than `assert.equal`, which is `Object.is` here and so reads `-0`
+      // and `0` as different numbers. They are one number, and the schema's `minimum`
+      // admits the spelling, so the corpus states the value it names.
+      assert.ok(frame[field] === value, `${why}: ${line} read ${frame[field]}, not ${value}`)
+    }
+  }
+})
+
 test('the corpus covers every operation and both directions of each', () => {
   // A contract slice that pinned only the shapes it found easy to write would
   // leave a whole operation unproven, so the coverage is asserted rather than

@@ -84,8 +84,20 @@ const MAX_COUNT = 9007199254740991
  */
 const MAX_NUMBER_LITERAL_CHARS = 32
 
-/** How many digits `MAX_COUNT` has, which is what bounds the arithmetic below. */
-const MAX_COUNT_DIGITS = 16
+/**
+ * The most *integer* digits a value on this wire may have before it is built.
+ *
+ * How many digits `MAX_COUNT` has, so nothing affordable is refused and nothing
+ * refused here could have been in bounds anyway. It counts the digits left of the
+ * point after the exponent is applied, never the digits the literal happens to be
+ * written with: charging a mantissa's zeros as integer digits is what made
+ * `1.00000000000000000` - a schema-legal spelling of `1`, and one the JVM reads -
+ * come back refused. The JVM states its own `MAX_INTEGER_DIGITS` for the same
+ * measurement and sets it at 20, one past a `Long`, because there the field's own
+ * range check is what refuses an over-bound value and says so in its message;
+ * here the range check below is this function's, so the bound can be exact.
+ */
+const MAX_INTEGER_DIGITS = 16
 
 /**
  * A JSON number, split into the four parts that decide what it means.
@@ -257,15 +269,32 @@ function isWholeShift (digits, shift) {
  * a two-billion-digit number, and a bound on the literal's length does not catch
  * it. Only once the count is known to be affordable is the value materialised, on
  * a string short enough that a `BigInt` of it is free.
+ *
+ * What is counted is the digits the *value* has left of the point once the shift is
+ * applied, which is the measure the JVM takes from the scale - and it is counted
+ * from the significant digits, so neither end of a mantissa's padding is charged as
+ * an integer digit. Counting the digits the literal was *written* with instead
+ * refused `1.00000000000000000` (a spelling of `1` the schema and the JVM both
+ * read) for its trailing zeros, and counting them after the shift but before
+ * stripping still refused `0.0000000000000000001e19` (another spelling of `1`) for
+ * its leading ones. The bound therefore carries no slack for either: it is exactly
+ * how many digits `MAX_COUNT` has.
+ *
+ * A mantissa of nothing but zeros is a spelling of zero whatever its exponent says,
+ * so it is answered before the count and never scaled. That is the same fast path
+ * `IntegralNumbers.kt` takes for the same reason: `0e2000000000` and
+ * `0e-9999999999999999999999999` are both legal zeros, and there is neither a
+ * number to build nor a bound to check for a value the exponent cannot change.
  */
 function isInRange (sign, digits, shift) {
-  if (digits.length + Math.max(shift, 0) > MAX_COUNT_DIGITS + 1) return false
+  const significant = digits.replace(/^0+/, '')
+  if (significant === '') return true
+  // Past here the value is nonzero, so a sign puts it below a count's own minimum.
+  if (sign === '-') return false
+  if (Math.max(significant.length + shift, 0) > MAX_INTEGER_DIGITS) return false
   const scaled = shift >= 0
-    ? digits + '0'.repeat(shift)
-    : digits.slice(0, Math.max(digits.length + shift, 0)) || '0'
-  // A negative value is below the bound unless it is a spelling of zero, which
-  // `-0` is and the schema accepts.
-  if (sign === '-' && NONZERO_DIGIT.test(scaled)) return false
+    ? significant + '0'.repeat(shift)
+    : significant.slice(0, Math.max(significant.length + shift, 0)) || '0'
   return BigInt(scaled) <= BigInt(MAX_COUNT)
 }
 

@@ -163,6 +163,22 @@ more a count than `1.5` is. And a literal whose cost is its point: `1e2000000000
 twelve characters asking for a two-billion-digit number, so both runtimes count the
 integer digits from the exponent or the scale *before* materialising anything - a bound
 on the literal's length alone would not catch that.
+**That count is taken from the *significant* digits, and neither end of a mantissa's
+padding may be charged to it.** Counting the digits the literal was *written* with
+refused `1.00000000000000000` for its trailing zeros, and counting them after the shift
+but before stripping the leading ones refused `0.0000000000000000001e19` - both
+spellings of `1`, and both of them accepted by the schema. So the bound carries no
+slack for either: it is exactly how many digits the largest legal value has.
+A mantissa of nothing but zeros is answered before the count and never scaled, because
+the exponent cannot change a zero: `0e2000000000` and `0e-9999999999999999999999999`
+are legal zeros with neither a number to build nor a bound to check, and the JVM needs
+that path for a second reason - `BigDecimal(String)` throws outright when the scale
+will not fit an `int`.
+The whole set of spellings both runtimes must agree on is checked in one place,
+`contract/fixtures/body-control/numeric-spellings.json`, which each suite sweeps over
+identical bytes; the JVM side also measures the schema's own verdict on each of them
+with a real validator. It is not under `valid`/`invalid` because a valid fixture must
+re-encode to its own bytes, which is precisely what a zero-fraction spelling cannot do.
 **Both readings are taken from the frame's own bytes, because a parsed number no longer
 knows how it was written.** `JSON.parse` answers with the nearest double, so
 `9007199254740991.4` arrives as a whole number, and `1.0000000000000000001` and

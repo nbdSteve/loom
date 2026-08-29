@@ -63,11 +63,25 @@ import java.math.BigInteger
  * The largest legal value on it is sixteen digits, and this admits twice that: a sign,
  * a full mantissa with a decimal point, and an exponent. Past it a literal is not a
  * peer spelling a number a different way but a line asking to be expensive, and the
- * bound is applied before anything parses it. Node has no equivalent bound and does
- * not need one, since `JSON.parse` answers a long literal with a rounded double rather
- * than with an exact value.
+ * bound is applied before anything parses it. Node states the same number for itself,
+ * and needs it for the same reason: it reads the literal out of the frame's own bytes
+ * rather than trusting what `JSON.parse` rounded it to, so it too has an unbounded
+ * string in hand before anything measures it.
  */
 private const val MAX_NUMBER_LITERAL_CHARS = 32
+
+/**
+ * A literal every one of whose mantissa digits is a zero, and so spells zero.
+ *
+ * Recognised before `BigDecimal`, not after, because `BigDecimal(String)` refuses a
+ * literal whose scale will not fit an `int`: `0e-9999999999999999999999999` is a
+ * schema-legal spelling of `0` that Node reads and this binding threw on, which is
+ * the same parity defect as reading `1.0` differently, in the other direction. The
+ * exponent cannot change a zero, so there is nothing to compute and nothing to
+ * materialise - and the length bound above is what keeps this from being asked about
+ * an unbounded string.
+ */
+private val ZERO_LITERAL = Regex("""^-?0+(?:\.0*)?(?:[eE][+-]?\d+)?$""")
 
 /**
  * The most integer digits a value on this wire may have before it is materialised.
@@ -90,13 +104,15 @@ private const val NOT_AN_INTEGER =
  * rule rather than a rounding: it throws for a nonzero fractional part however the
  * value is written, so `1.0` and `1e0` pass and `1.5` and `1.5e0` do not.
  */
-private fun integralOrNull(literal: String): BigInteger? {
-    if (literal.length > MAX_NUMBER_LITERAL_CHARS) return null
-    val decimal = runCatching { BigDecimal(literal) }.getOrNull()
-    return decimal
-        ?.takeIf { it.precision().toLong() - it.scale().toLong() <= MAX_INTEGER_DIGITS }
-        ?.let { runCatching { it.toBigIntegerExact() }.getOrNull() }
-}
+private fun integralOrNull(literal: String): BigInteger? =
+    when {
+        literal.length > MAX_NUMBER_LITERAL_CHARS -> null
+        ZERO_LITERAL.matches(literal) -> BigInteger.ZERO
+        else ->
+            runCatching { BigDecimal(literal) }.getOrNull()
+                ?.takeIf { it.precision().toLong() - it.scale().toLong() <= MAX_INTEGER_DIGITS }
+                ?.let { runCatching { it.toBigIntegerExact() }.getOrNull() }
+    }
 
 /** The literal a decoder is sitting on, or null when it is not an unquoted number. */
 private fun numberLiteral(decoder: Decoder): String? {
