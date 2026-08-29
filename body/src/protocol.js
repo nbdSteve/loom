@@ -74,6 +74,38 @@ const MAX_ID_CHARS = 64
 const MAX_COUNT = 9007199254740991
 
 /**
+ * Longest numeric literal this wire will look at, in characters.
+ *
+ * The largest legal value on it is sixteen digits, and this admits twice that: a
+ * sign, a full mantissa with a decimal point, and an exponent. Past it a literal
+ * is not a peer spelling a number a different way but a line asking to be
+ * expensive, and the bound is applied before anything measures it. The JVM
+ * binding states the same number for itself.
+ */
+const MAX_NUMBER_LITERAL_CHARS = 32
+
+/** How many digits `MAX_COUNT` has, which is what bounds the arithmetic below. */
+const MAX_COUNT_DIGITS = 16
+
+/**
+ * A JSON number, split into the four parts that decide what it means.
+ *
+ * Deliberately looser than JSON's own grammar - it admits a leading zero - because
+ * it is only ever applied to a literal `JSON.parse` has already accepted, so
+ * re-stating the grammar here would be a second, driftable copy of it.
+ */
+const NUMBER_LITERAL = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/
+
+/** Where a number may begin, for the scanner that finds one in a frame. */
+const NUMBER_START = /[-0-9]/
+
+/** Every character a JSON number can be made of, for finding where one ends. */
+const NUMBER_CHARACTERS = /[-+0-9.eE]/
+
+/** Any digit that would make a value nonzero, for the two tests that need one. */
+const NONZERO_DIGIT = /[1-9]/
+
+/**
  * Fewest requests a status report may say the process has handled.
  *
  * One, not zero: answering the status request is itself handling a request, so a
@@ -81,6 +113,15 @@ const MAX_COUNT = 9007199254740991
  * so and its `minimum` did not.
  */
 const MIN_REQUESTS_HANDLED = 1
+
+/**
+ * The three numbers a status report carries, named once.
+ *
+ * Every one of them is bounded the same way and read from the frame's own bytes
+ * the same way, so naming them once is what stops a fourth count being added and
+ * inheriting only half of that.
+ */
+const STATUS_COUNTS = ['uptimeMs', 'stateMs', 'requestsHandled']
 
 /**
  * What an id may contain. Deliberately narrow: an id is echoed into a frame and
@@ -167,6 +208,129 @@ function isCount (value) {
 }
 
 /**
+ * Whether the literal `name` was written with spells a whole number in bounds.
+ *
+ * This is the half of a number's contract that `JSON.parse` destroys, and it is
+ * the reason every number on this wire is read from the frame's own text as well
+ * as from the parsed object. `JSON.parse` answers with the nearest double, so
+ * `9007199254740991.4` arrives as a whole number and `1.0000000000000000001`
+ * arrives as `1`: both are fractions to the schema, both were accepted here, and
+ * the checks above them cannot tell because the fraction is gone before they run.
+ * The other direction is the one the JVM had to fix - `1.0` and `1e0` *are* whole
+ * numbers to the schema - so both runtimes now read the same rule off the same
+ * bytes rather than each inheriting its own parser's idea of an integer.
+ *
+ * A missing literal answers false. Every top-level number in a frame this module
+ * has already parsed is found by [topLevelNumbers], so an absent one means the
+ * field held something that is not a number at all.
+ */
+function spellsWholeNumber (literals, name) {
+  const literal = literals.get(name)
+  if (typeof literal !== 'string' || literal.length > MAX_NUMBER_LITERAL_CHARS) return false
+  const parts = NUMBER_LITERAL.exec(literal)
+  if (parts === null) return false
+  const [, sign, whole, fraction = '', exponent = '0'] = parts
+  const digits = whole + fraction
+  // Where the decimal point lands: the exponent, less the digits already right of
+  // the point. Positive shifts the point right, negative leaves it inside.
+  const shift = Number(exponent) - fraction.length
+  return isWholeShift(digits, shift) && isInRange(sign, digits, shift)
+}
+
+/**
+ * Whether `digits` shifted by `shift` places leaves nothing after the point.
+ *
+ * Positive or zero always does. Negative does only when every digit the shift
+ * would move right of the point is a zero, which is what makes `1.0`, `1.00`,
+ * `0.1e1` and `20e-1` whole numbers and `1.5`, `15e-1` and `1e-30` not.
+ */
+function isWholeShift (digits, shift) {
+  if (shift >= 0) return true
+  return !NONZERO_DIGIT.test(digits.slice(Math.max(digits.length + shift, 0)))
+}
+
+/**
+ * Whether the exact value `digits` shifted by `shift` spells is `0..MAX_COUNT`.
+ *
+ * The digit count is checked *before* the value is built, which is the whole point
+ * of doing this arithmetic by hand: `1e2000000000` is twelve characters asking for
+ * a two-billion-digit number, and a bound on the literal's length does not catch
+ * it. Only once the count is known to be affordable is the value materialised, on
+ * a string short enough that a `BigInt` of it is free.
+ */
+function isInRange (sign, digits, shift) {
+  if (digits.length + Math.max(shift, 0) > MAX_COUNT_DIGITS + 1) return false
+  const scaled = shift >= 0
+    ? digits + '0'.repeat(shift)
+    : digits.slice(0, Math.max(digits.length + shift, 0)) || '0'
+  // A negative value is below the bound unless it is a spelling of zero, which
+  // `-0` is and the schema accepts.
+  if (sign === '-' && NONZERO_DIGIT.test(scaled)) return false
+  return BigInt(scaled) <= BigInt(MAX_COUNT)
+}
+
+/**
+ * Every top-level member of `text` whose value is a number, as written.
+ *
+ * A frame's numbers have to be read from its bytes, and by the time either decoder
+ * holds an object the text of them is gone - so this walks the line the way
+ * [namesAMemberTwice] does, skipping string literals rather than trying to
+ * recognise a number inside one.
+ *
+ * It runs only on text `JSON.parse` has already accepted, which is what lets it
+ * stay a plain walk: it does not have to recognise malformed JSON, because a frame
+ * that is not JSON was refused as `malformedFrame` before this is called. A number
+ * nested inside an object or an array is deliberately not collected, since no
+ * field of this generation holds either and an unknown key is refused anyway.
+ */
+function topLevelNumbers (text) {
+  const literals = new Map()
+  let depth = 0
+  let name
+  let index = 0
+  while (index < text.length) {
+    const character = text[index]
+    if (character === '{' || character === '[') {
+      depth += 1
+      index += 1
+    } else if (character === '}' || character === ']') {
+      depth -= 1
+      name = undefined
+      index += 1
+    } else if (character === '"') {
+      const after = endOfStringLiteral(text, index)
+      if (after === undefined) return literals
+      if (depth === 1 && isFollowedByColon(text, after)) name = memberName(text.slice(index, after))
+      index = after
+    } else if (NUMBER_START.test(character)) {
+      const after = endOfNumberLiteral(text, index)
+      if (depth === 1 && name !== undefined) {
+        literals.set(name, text.slice(index, after))
+        name = undefined
+      }
+      index = after
+    } else {
+      index += 1
+    }
+  }
+  return literals
+}
+
+/**
+ * One past the last character of the number beginning at `open`.
+ *
+ * Every character a JSON number can hold and nothing else, so the run stops at the
+ * comma, brace or whitespace that must follow it. On text that is not valid JSON
+ * this may take in more than one number; that costs nothing, because such text is
+ * refused before this runs and a literal it produced would fail its own check.
+ */
+function endOfNumberLiteral (text, open) {
+  let index = open
+  while (index < text.length && NUMBER_CHARACTERS.test(text[index])) index += 1
+  return index
+}
+
+/**
  * Whether a status report's three numbers could have been measured together.
  *
  * Each is bounded on its own above. This is the part no JSON Schema can state,
@@ -205,11 +369,12 @@ function decodeRequest (line) {
     return { ok: false, code: 'malformedFrame' }
   }
   if (!isPlainObject(raw)) return { ok: false, code: 'malformedFrame' }
+  const literals = topLevelNumbers(line)
 
   // Echoed on every refusal below, so a controller can retire the right request.
   const requestId = isControlId(raw.requestId) ? raw.requestId : undefined
 
-  if (raw.protocol !== PROTOCOL_VERSION) {
+  if (raw.protocol !== PROTOCOL_VERSION || !spellsWholeNumber(literals, 'protocol')) {
     return { ok: false, code: 'unsupportedProtocol', requestId }
   }
   if (!isControlId(raw.requestId) || !isControlId(raw.agentId)) {
@@ -248,7 +413,10 @@ function decodeResponse (line) {
     return { ok: false, code: 'malformedFrame' }
   }
   if (!isPlainObject(raw)) return { ok: false, code: 'malformedFrame' }
-  if (raw.protocol !== PROTOCOL_VERSION) return { ok: false, code: 'unsupportedProtocol' }
+  const literals = topLevelNumbers(line)
+  if (raw.protocol !== PROTOCOL_VERSION || !spellsWholeNumber(literals, 'protocol')) {
+    return { ok: false, code: 'unsupportedProtocol' }
+  }
   if (!isControlId(raw.agentId)) return { ok: false, code: 'invalidField' }
 
   // A refusal carries no op, which is what tells the two frames apart.
@@ -274,11 +442,14 @@ function decodeResponse (line) {
       : { ok: false, code: 'invalidField' }
   }
   if (raw.op === 'status') {
-    if (!isCount(raw.uptimeMs) || !isCount(raw.stateMs) || !isCount(raw.requestsHandled)) {
-      return { ok: false, code: 'invalidField' }
-    }
+    // Each count twice: once as the value it parsed to, and once as the literal it
+    // was written as, because a fraction is gone by the time the value exists.
+    const counted = STATUS_COUNTS.every(
+      (name) => isCount(raw[name]) && spellsWholeNumber(literals, name)
+    )
+    if (!counted) return { ok: false, code: 'invalidField' }
     if (!isCoherentStatus(raw)) return { ok: false, code: 'invalidField' }
-    return noUnknownKeys(raw, [...envelope, 'uptimeMs', 'stateMs', 'requestsHandled'])
+    return noUnknownKeys(raw, [...envelope, ...STATUS_COUNTS])
       ? { ok: true, response: raw }
       : { ok: false, code: 'invalidField' }
   }

@@ -160,12 +160,17 @@ on the same bytes so the two readings are proven equal rather than asserted to b
 `invalid/response-status-fractional-count.json`.
 Two things are still refused. A fraction, however it is spelled, since `1.5e0` is no
 more a count than `1.5` is. And a literal whose cost is its point: `1e2000000000` is
-twelve characters asking for a two-billion-digit number, which `BigDecimal` parses
-cheaply and would only materialise when asked for its integer value, so the JVM measures
-the integer digits from the scale first and refuses before building anything. A
-character bound alone would not catch that. Node needs no equivalent, because
-`JSON.parse` answers a long literal with a rounded double rather than an exact value.
-That rounding is the one residual: `9007199254740991.4` is fractional to the schema and
-refused by the JVM, and Node sees a whole number by the time the codec runs. The JVM is
-aligned with the schema rather than with the rounding, so the stricter of the two
-readings is the one a third party writing a frame by hand meets.
+twelve characters asking for a two-billion-digit number, so both runtimes count the
+integer digits from the exponent or the scale *before* materialising anything - a bound
+on the literal's length alone would not catch that.
+**Both readings are taken from the frame's own bytes, because a parsed number no longer
+knows how it was written.** `JSON.parse` answers with the nearest double, so
+`9007199254740991.4` arrives as a whole number, and `1.0000000000000000001` and
+`0.9999999999999999999` both arrive as exactly `1` - fractions to the schema, invisible
+to any check of the value, and not even catchable by comparing against the protocol
+version. `spellsWholeNumber` therefore re-reads the literal out of the line, using the
+same walk `namesAMemberTwice` uses to skip string literals, and every number on this
+wire is checked twice: once as the value it parsed to and once as the text it was
+written as. The JVM reads `BigDecimal` for the same reason, so neither runtime inherits
+its parser's idea of an integer and the schema's reading is the only one either of them
+has.

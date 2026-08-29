@@ -450,14 +450,46 @@ test('a fraction is refused however the frame spells it', () => {
     '"state":"ready","uptimeMs":10.5,"stateMs":5,"requestsHandled":1}'
   assert.equal(decodeResponse(fractional).code, 'invalidField')
 
-  // One residual, stated rather than fixed. `JSON.parse` rounds a literal past
-  // the safe-integer range to a double, so a fraction beyond the seventeenth
-  // digit is gone before this codec ever sees the number: the schema refuses
-  // that frame and this decoder cannot. Narrowing here would mean re-reading the
-  // raw text for a case no encoder produces, and the JVM is aligned with the
-  // schema, so the wire's stricter reading is the one a peer meets.
-  const rounded = `{"op":"status","protocol":1,"requestId":"req-2","agentId":"${AGENT}",` +
-    `"state":"ready","uptimeMs":${MAX_COUNT}.4,"stateMs":5,"requestsHandled":1}`
-  assert.equal(decodeResponse(rounded).ok, true, 'the rounding happens in JSON.parse, not here')
-  assert.equal(decodeResponse(rounded).response.uptimeMs, MAX_COUNT)
+  // The case the value alone cannot catch, and the reason the literal is read at
+  // all: `JSON.parse` answers a long literal with the nearest double, so the
+  // fraction is gone before any check of the number could run. Every one of these
+  // rounds to something a value-only check accepts - the first two to `MAX_COUNT`
+  // itself, the last two to exactly `1`, so even a comparison against the protocol
+  // version could not see them.
+  for (const literal of [`${MAX_COUNT}.4`, `${MAX_COUNT}.5`, '1.0000000000000000001', '0.9999999999999999999']) {
+    const line = `{"op":"status","protocol":1,"requestId":"req-2","agentId":"${AGENT}",` +
+      `"state":"ready","uptimeMs":${literal},"stateMs":5,"requestsHandled":1}`
+    assert.equal(decodeResponse(line).code, 'invalidField', `uptimeMs ${literal}`)
+    const asProtocol = `{"op":"handshake","protocol":${literal},"requestId":"req-1","agentId":"${AGENT}"}`
+    assert.equal(decodeRequest(asProtocol).code, 'unsupportedProtocol', `protocol ${literal}`)
+  }
+})
+
+test('a count outside the bound is refused however few characters it takes to write', () => {
+  // Three shapes of the same refusal, and only the first of them is a long number.
+  // `1e16` is four characters over the bound and `1e2000000000` is twelve
+  // characters asking for a two-billion-digit one, so a bound on the literal's
+  // length would let both through: the digits are counted from the exponent before
+  // any value is built, which is what keeps the refusal cheap.
+  const over = [`${MAX_COUNT + 2}`, '9007199254740993', '1e16', '1e400', '1e2000000000', '-1', '-1e0', `-${MAX_COUNT}`]
+  for (const literal of over) {
+    const line = `{"op":"status","protocol":1,"requestId":"req-2","agentId":"${AGENT}",` +
+      `"state":"ready","uptimeMs":${literal},"stateMs":5,"requestsHandled":1}`
+    assert.equal(decodeResponse(line).code, 'invalidField', `uptimeMs ${literal}`)
+  }
+
+  // A literal longer than the wire will look at is refused on its length alone,
+  // before it is measured: the bound exists so that no arithmetic here is ever
+  // handed an unbounded string.
+  const long = `1.${'0'.repeat(64)}`
+  const padded = `{"op":"status","protocol":1,"requestId":"req-2","agentId":"${AGENT}",` +
+    `"state":"ready","uptimeMs":${long},"stateMs":5,"requestsHandled":1}`
+  assert.equal(decodeResponse(padded).code, 'invalidField', 'a padded whole number is still too long to read')
+
+  // And the largest legal count is still legal, spelled long-hand and short.
+  for (const literal of [`${MAX_COUNT}`, '9007199254740991.0', '0', '-0', '20e-1', '9007199254740991e0']) {
+    const line = `{"op":"status","protocol":1,"requestId":"req-2","agentId":"${AGENT}",` +
+      `"state":"ready","uptimeMs":${MAX_COUNT},"stateMs":${literal},"requestsHandled":1}`
+    assert.equal(decodeResponse(line).ok, true, `stateMs ${literal}`)
+  }
 })

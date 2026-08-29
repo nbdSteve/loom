@@ -35,11 +35,14 @@
  *    affordable. The measurement is done in `Long` arithmetic because `precision -
  *    scale` overflows `Int` for exactly the literals worth refusing.
  *
- * The one place this leaves the two runtimes apart is narrower than the one it closes,
- * and it is the schema that decides it. `9007199254740991.4` reaches `JSON.parse` as a
- * double, rounds to a whole number, and is accepted by Node; it is fractional to the
- * schema, and so it is refused here. Aligning with the schema rather than with the
- * rounding is the whole point, and `body/README.md` records the residual.
+ * Reading the *literal* rather than a parsed value is what both runtimes now have in
+ * common, and it is `BigDecimal` here for the same reason it is a scan of the frame's
+ * own bytes in Node: a number that has been through `JSON.parse` no longer knows how it
+ * was written, so `9007199254740991.4` arrives as a whole number and
+ * `1.0000000000000000001` arrives as exactly `1`. Both are fractional to the schema and
+ * invisible to any check of the value. Neither binding therefore inherits its parser's
+ * idea of an integer, and the schema's definition is the only reading either of them
+ * has.
  */
 package dev.loom.bodycontrol
 
