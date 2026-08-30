@@ -14,10 +14,15 @@
     "disagreed, which is how two parity defects shipped inside the commits that were",
     "written to remove them.",
     "",
-    "Amplifying literals such as `1e2000000000` are deliberately absent. They belong to",
-    "each runtime's own bounded tests, because a shared list is swept through the real",
-    "validator too, and comparing such a literal against the schema's `maximum` would",
-    "materialise the digits the guards exist to refuse.",
+    "A literal amplifying *upward*, such as `1e2000000000`, is deliberately absent: it",
+    "belongs to each runtime's own bounded tests, because a shared list is swept through",
+    "the real validator too and comparing it against the schema's `maximum` would",
+    "materialise the digits the guards exist to refuse. Its mirror *downward* is here,",
+    "though, and is the one family this list must carry: a large negative exponent is the",
+    "same cost through the other end of the same guard, it is what a one-sided bound let",
+    "past, and the parser above rounds it to zero before any keyword sees it - so the",
+    "validator prices it at nothing while a decoder that reads the literal has to refuse",
+    "it. That asymmetry is exactly what a per-runtime list cannot state.",
     "",
     "Five cases carry `validatorAccepts` as well. A real validator reads these bytes",
     "through a parser that rounds a literal to a double before any keyword sees it, so",
@@ -354,6 +359,34 @@
       "line": "{\"op\":\"status\",\"protocol\":1,\"requestId\":\"req-2\",\"agentId\":\"agent-alpha\",\"state\":\"ready\",\"uptimeMs\":1.0000000000000000001,\"stateMs\":0,\"requestsHandled\":1}",
       "accepted": false,
       "validatorAccepts": true
+    },
+    {
+      "why": "a nonzero mantissa under a huge negative exponent, the shape a one-sided bound let past",
+      "direction": "request",
+      "field": "protocol",
+      "line": "{\"op\":\"handshake\",\"protocol\":1e-100000000,\"requestId\":\"req-1\",\"agentId\":\"agent-alpha\"}",
+      "accepted": false
+    },
+    {
+      "why": "the same shape negated, since the guard reads a magnitude and not a sign",
+      "direction": "request",
+      "field": "protocol",
+      "line": "{\"op\":\"handshake\",\"protocol\":-1e-100000000,\"requestId\":\"req-1\",\"agentId\":\"agent-alpha\"}",
+      "accepted": false
+    },
+    {
+      "why": "and the same shape on a count, which is the other field a peer chooses the cost of",
+      "direction": "response",
+      "field": "requestsHandled",
+      "line": "{\"op\":\"status\",\"protocol\":1,\"requestId\":\"req-2\",\"agentId\":\"agent-alpha\",\"state\":\"ready\",\"uptimeMs\":0,\"stateMs\":0,\"requestsHandled\":1e-100000000}",
+      "accepted": false
+    },
+    {
+      "why": "the longest literal this wire reads, spent entirely on that shape",
+      "direction": "response",
+      "field": "requestsHandled",
+      "line": "{\"op\":\"status\",\"protocol\":1,\"requestId\":\"req-2\",\"agentId\":\"agent-alpha\",\"state\":\"ready\",\"uptimeMs\":0,\"stateMs\":0,\"requestsHandled\":-1.000000000000000000e-999999999}",
+      "accepted": false
     }
   ]
 }

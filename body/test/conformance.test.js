@@ -34,7 +34,7 @@ const {
 const FIXTURES = path.join(__dirname, '..', '..', 'contract', 'fixtures', 'body-control')
 
 /** How many spellings `numeric-spellings.json` states; pinned by both suites. */
-const SHARED_NUMERIC_CASES = 42
+const SHARED_NUMERIC_CASES = 46
 
 /** Every fixture in `kind`, as `{ name, text }`, sorted so a failure names a stable case. */
 function fixtures (kind) {

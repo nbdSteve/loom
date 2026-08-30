@@ -648,6 +648,7 @@ class BodyControlConformanceTest {
         when (field) {
             "protocol" -> decodeBodyRequest(line).protocol.toLong()
             "uptimeMs" -> (decodeBodyResponse(line) as BodyResponse.StatusReport).uptimeMs
+            "requestsHandled" -> (decodeBodyResponse(line) as BodyResponse.StatusReport).requestsHandled
             else -> throw AssertionError("the shared numeric corpus names a field this suite cannot read: $field")
         }
 
@@ -722,7 +723,7 @@ class BodyControlConformanceTest {
          * `body/test/conformance.test.js`, which is the point - neither runtime can
          * quietly stop reading a spelling the other one still does.
          */
-        const val SHARED_NUMERIC_CASES = 42
+        const val SHARED_NUMERIC_CASES = 46
 
         /**
          * How long a refused numeric literal may take, generously.

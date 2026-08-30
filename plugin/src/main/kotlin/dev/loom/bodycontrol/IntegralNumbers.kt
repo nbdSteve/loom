@@ -88,10 +88,17 @@ private val ZERO_LITERAL = Regex("""^-?0+(?:\.0*)?(?:[eE][+-]?\d+)?$""")
 /**
  * The most integer digits a value on this wire may have before it is materialised.
  *
- * Twenty, which is one more than a `Long` can hold, so a value that overflows the
- * field is materialised and refused by the field's own range check with the field's own
- * message, while a value whose digit count is absurd is refused here without ever being
- * built. See the file header for why the arithmetic is done in `Long`.
+ * Twenty, which is a digit more than a `Long` holds, so that this bound never becomes
+ * the thing that refuses a value the *wire's* own maximum should have refused: the
+ * largest count on it is sixteen digits, and a seventeen- to nineteen-digit value fits a
+ * `Long`, so it is materialised and refused by the field's own range check with the
+ * field's own message. Only past that is the slack spent. A twenty-digit value has a
+ * magnitude of at least `1e19` and so overflows `Long.MAX_VALUE` itself, which
+ * `integralLongOrNull` reports as no integer at all and this wire says with the one
+ * fixed [NOT_AN_INTEGER] message - honest rather than ideal, and unambiguous either way,
+ * since nothing with twenty integer digits could have been in range. Past twenty the
+ * digit count is absurd and is refused here without anything being built at all. See the
+ * file header for why the arithmetic is done in `Long`.
  *
  * It is the ceiling only. What refuses an absurd count of digits to the *right* of the
  * point - the same cost, reached by a negative exponent instead of a positive one - is
