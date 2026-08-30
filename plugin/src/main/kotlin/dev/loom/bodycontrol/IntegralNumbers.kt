@@ -28,12 +28,14 @@
  *  - **A value outside what the field can hold**, which is the ordinary range check the
  *    types already state; this file only has to get the literal as far as a `Long`.
  *  - **A literal whose cost is its point.** `1e2000000000` is twelve characters that
- *    ask for a two-billion-digit number: `BigDecimal` parses it happily, storing an
- *    unscaled `1` and a scale of `-2000000000`, and only *materialises* the digits when
- *    something asks for the integer value. So the number of integer digits is measured
- *    from the scale first and the value is materialised only once it is known to be
- *    affordable. The measurement is done in `Long` arithmetic because `precision -
- *    scale` overflows `Int` for exactly the literals worth refusing.
+ *    ask for a two-billion-digit number, and `1e-100000000` is twelve that ask for a
+ *    hundred-million-digit division: `BigDecimal` parses both happily, storing an
+ *    unscaled `1` and a scale of either sign, and only *materialises* the digits when
+ *    something asks for the integer value. So the scale is read first, from both ends,
+ *    and the value is materialised only once it is known to be affordable - see
+ *    `affordablyWhole`, whose two sides are one bound and not a ceiling with a
+ *    courtesy. The measurement is done in `Long` arithmetic because `precision - scale`
+ *    overflows `Int` for exactly the literals worth refusing.
  *
  * Reading the *literal* rather than a parsed value is what both runtimes now have in
  * common, and it is `BigDecimal` here for the same reason it is a scan of the frame's
@@ -90,6 +92,10 @@ private val ZERO_LITERAL = Regex("""^-?0+(?:\.0*)?(?:[eE][+-]?\d+)?$""")
  * field is materialised and refused by the field's own range check with the field's own
  * message, while a value whose digit count is absurd is refused here without ever being
  * built. See the file header for why the arithmetic is done in `Long`.
+ *
+ * It is the ceiling only. What refuses an absurd count of digits to the *right* of the
+ * point - the same cost, reached by a negative exponent instead of a positive one - is
+ * the floor in `affordablyWhole`, and neither side is sufficient alone.
  */
 private const val MAX_INTEGER_DIGITS = 20L
 
@@ -110,9 +116,37 @@ private fun integralOrNull(literal: String): BigInteger? =
         ZERO_LITERAL.matches(literal) -> BigInteger.ZERO
         else ->
             runCatching { BigDecimal(literal) }.getOrNull()
-                ?.takeIf { it.precision().toLong() - it.scale().toLong() <= MAX_INTEGER_DIGITS }
+                ?.takeIf { affordablyWhole(it) }
                 ?.let { runCatching { it.toBigIntegerExact() }.getOrNull() }
     }
+
+/**
+ * Whether a nonzero literal can spell a whole number this wire holds, cheaply enough to try.
+ *
+ * The bound has to be two-sided, and a one-sided one is what this had: `precision - scale`
+ * is how many digits the value has left of the point, so a *negative* exponent makes it
+ * negative and it passed the ceiling trivially. `1e-100000000` is twelve characters that
+ * reached [BigDecimal.toBigIntegerExact], which divides by `10^scale` and so materialised a
+ * hundred-million-digit number to discover a fraction it could have been told about from the
+ * scale - forty-seven seconds of one core for one frame from any peer, against nothing at all
+ * in Node. A length bound cannot catch it, for the same reason it cannot catch the positive
+ * direction.
+ *
+ * The floor is `scale < precision`, which is exact rather than cautious: it is the statement
+ * that the value's magnitude is at least one, and every nonzero whole number's is. So nothing
+ * it refuses could have been whole, and every spelling with a fractional tail this wire
+ * accepts - `1.0`, `1.00000000000000000`, `20e-1`, `0.0000000000000000001e19` - is on the
+ * legal side of it and still goes through the exact test, which is what decides integrality.
+ *
+ * Both sides together bound what may be built: past the floor a positive scale is smaller
+ * than the precision, which the literal's own length bounds, and a negative scale is bounded
+ * by the ceiling.
+ */
+private fun affordablyWhole(decimal: BigDecimal): Boolean {
+    val precision = decimal.precision().toLong()
+    val scale = decimal.scale().toLong()
+    return scale < precision && precision - scale <= MAX_INTEGER_DIGITS
+}
 
 /** The literal a decoder is sitting on, or null when it is not an unquoted number. */
 private fun numberLiteral(decoder: Decoder): String? {

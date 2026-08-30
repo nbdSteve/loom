@@ -33,6 +33,9 @@ const {
 
 const FIXTURES = path.join(__dirname, '..', '..', 'contract', 'fixtures', 'body-control')
 
+/** How many spellings `numeric-spellings.json` states; pinned by both suites. */
+const SHARED_NUMERIC_CASES = 42
+
 /** Every fixture in `kind`, as `{ name, text }`, sorted so a failure names a stable case. */
 function fixtures (kind) {
   const dir = path.join(FIXTURES, kind)
@@ -162,7 +165,13 @@ test('every shared numeric spelling is read the way the schema reads it', () => 
   // list is what let two parity defects ship: neither list held a literal the other
   // one disagreed about.
   const { cases } = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'numeric-spellings.json'), 'utf8'))
-  assert.ok(cases.length > 0, 'the shared numeric corpus is empty')
+  // The count is pinned rather than merely nonzero, and both suites pin the same number:
+  // a sweep over whatever it finds passes just as happily over a corpus somebody has
+  // deleted a case from, which is the one failure a shared list is here to prevent.
+  // Adding a case means raising this in `body/test/conformance.test.js` and in
+  // `BodyControlConformanceTest`, which is the point - neither runtime can quietly stop
+  // reading a spelling the other one still does.
+  assert.equal(cases.length, SHARED_NUMERIC_CASES, 'the shared numeric corpus has gained or lost cases')
   for (const { why, direction, field, line, accepted, value } of cases) {
     const decoded = direction === 'request' ? decodeRequest(line) : decodeResponse(line)
     assert.equal(decoded.ok, accepted, `${why}: ${line}`)
