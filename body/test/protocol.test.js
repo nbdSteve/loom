@@ -39,9 +39,9 @@ const AGENT = 'agent-alpha'
  * `build-host-07.internal.example`. `ControlId` admits letters, digits, `.`, `_`,
  * `-` and `:`, so a hostname with no separator in it is a legal id and the next
  * test says so outright. That is the honest bound: an id is refused for carrying a
- * separator, whitespace, a quote, a newline or free text - the things that break a
- * frame or a log line - and a token indistinguishable from a legitimate agent name
- * cannot be refused for resembling a machine.
+ * slash, backslash, whitespace, quote or newline - the things that make up the
+ * path and diagnostic shapes above - and a token indistinguishable from a legitimate
+ * agent name cannot be refused for resembling a machine.
  */
 const LEAK_BEARING = [
   '/tmp/secret',
@@ -79,9 +79,10 @@ test('every operation this generation has decodes, and nothing else does', () =>
 })
 
 test('the protocol generation is settled before any other field is read', () => {
-  // Every other field is also wrong here. The generation is what must be reported,
-  // because a later generation may spell the rest differently and a field read
-  // under the wrong generation is worse than a refusal.
+  // Every generation-specific field is also wrong here. The generation is what
+  // must be reported, because a later generation may spell the rest differently
+  // and a field interpreted under the wrong generation is worse than a refusal.
+  // requestId is bounded only so that refusal can still be correlated.
   const decoded = decodeRequest(lineOf({ op: 'perceive', protocol: 2, requestId: 'req-1', agentId: '' }))
   assert.deepEqual(decoded, { ok: false, code: 'unsupportedProtocol', requestId: 'req-1' })
 
@@ -264,9 +265,9 @@ test('a status report\'s three numbers must be measurable together', () => {
 
 test('a builder refuses a frame its own decoder would refuse', () => {
   const refused = [
-    // An id that would carry a path, a credential, a machine name or a newline
-    // into a frame - the shapes the protocol's error-output guarantee is about,
-    // and the ones the closed `error` enum does nothing to bound.
+    // An id that would carry a path, a credential location, a transport error or
+    // a newline into a frame - the shapes the protocol's error-output guarantee
+    // is about, and the ones the closed `error` enum does nothing to bound.
     ...LEAK_BEARING.flatMap((id) => [
       () => handshakeAccepted({ requestId: id, agentId: AGENT, state: 'ready', username: 'loom_alpha' }),
       () => handshakeAccepted({ requestId: 'req-1', agentId: id, state: 'ready', username: 'loom_alpha' }),
@@ -371,8 +372,8 @@ test('a refusal carries a code from the closed set and never free text', () => {
   }
   // The one place a caller's mistake could put text on the wire. It cannot: an
   // unknown code becomes malformedFrame rather than travelling, which is what makes
-  // "no exception string, path, machine name or token in a refusal" structural
-  // rather than a matter of every call site being careful.
+  // "no exception string, path, machine name or token as a refusal reason"
+  // structural rather than a matter of every call site being careful.
   for (const code of [
     'boom',
     'Error: connect ECONNREFUSED 127.0.0.1:25565',

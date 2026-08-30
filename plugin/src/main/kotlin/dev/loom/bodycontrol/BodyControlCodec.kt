@@ -3,9 +3,7 @@
  *
  * The types in `BodyControl.kt` refuse every bound the schema states in their own
  * `init` blocks, so one of those types existing is a frame that is legal. What an
- * `init` cannot refuse is a fact about the *bytes* rather than about any one field, and
- * there are two of those on this wire - both of them already thrown away by the time
- * any value reaches an `init`:
+ * `init` cannot refuse are two facts discarded before a constructed value reaches it:
  *
  *  - **A member named twice.** JSON's data model has no room for a duplicate, so what a
  *    parser does with `{"agentId":"a","agentId":"b"}` is a property of the parser and
@@ -15,11 +13,11 @@
  *    lifecycle protocol exists to remove. [decodeBodyRequest] and its siblings scan the
  *    raw line for one before they parse it, the way `body/src/protocol.js` does. The
  *    scanner itself is `DuplicateMembers.kt`, which knows nothing of this protocol.
- *  - **An explicit null.** `explicitNulls = false` is what lets an absent `requestId`
- *    stay absent on the way out, and it is also why `"requestId":null` arrives as an
- *    *absent* field on the way in - so a refusal naming no request and a refusal
- *    naming a null one decoded to the same value, and the schema's refusal of the
- *    second (no property here is nullable) was a rule the socket walked past.
+ *  - **An explicit null.** It survives the JSON parse, but `explicitNulls = false` -
+ *    which lets an absent `requestId` stay absent on the way out - maps
+ *    `"requestId":null` to an *absent* field during binding decode. A refusal naming
+ *    no request and one naming null would therefore construct the same value, even
+ *    though the schema refuses the second because no property here is nullable.
  *
  * So nothing in Loom may call `decodeFromString` on a body-control type directly. The
  * three functions below are the way in, and they check the bytes before the parse and
@@ -84,7 +82,7 @@ fun encodeBodyResponse(frame: BodyResponse): String = BodyControlJson.encodeToSt
 fun encodeBodyError(frame: BodyError): String = BodyControlJson.encodeToString(BodyError.serializer(), frame)
 
 /**
- * The frame's parse tree, once the two facts a parse would have destroyed are checked.
+ * The frame's parse tree, once the raw duplicate and pre-binding null checks are complete.
  *
  * Order is load-bearing: the duplicate scan reads the bytes, so it has to run before
  * anything parses them, and the null walk reads the tree, so it has to run before

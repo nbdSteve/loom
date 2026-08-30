@@ -25,7 +25,7 @@ private const val JSON_WHITESPACE = " \t\n\r"
  * Names are tracked per object depth, so the same name in two different objects is not
  * a duplicate; string literals are stepped over whole, so a brace or a colon inside a
  * value is not read as structure; and a name is compared *decoded*, so `"op"` and
- * `"op"` are the one name they spell. Text this cannot walk to the end of is not
+ * `"\u006fp"` are the one name they spell. Text this cannot walk to the end of is not
  * reported as a duplicate: it is not valid JSON either, and the parse a moment later
  * refuses it for that instead.
  */

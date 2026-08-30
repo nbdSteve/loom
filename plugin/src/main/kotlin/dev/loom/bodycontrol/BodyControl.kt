@@ -3,19 +3,19 @@
  *
  * The single source of truth for these types is `contract/body-control.schema.json`,
  * and the Node side carries its own hand-written codec in `body/src/protocol.js`.
- * Neither binding is generated from the schema; the shared fixtures under
- * `contract/fixtures/body-control` are what keep the three descriptions of one wire
+ * Neither binding is generated from the schema; the shared conformance corpus under
+ * `contract/fixtures/body-control` is what keeps the three descriptions of one wire
  * from drifting, and BodyControlConformanceTest fails the build when they do.
  *
  * This is deliberately NOT the perception/decision contract in `dev.loom.contract`.
  * That one carries what an agent knows and decides; this one carries only whether a
  * body process is alive, which lifecycle state it is in, and when to stop. The two
- * are siblings that share no vocabulary, and BodyControlBoundaryTest pins that this
- * package depends on nothing else in Loom at all - not the other contract, and not
- * any server API. `BodyControlCodec.kt` therefore states this wire's Json
- * configuration for itself rather than importing the canonical
- * `dev.loom.contract.LoomJson` whose settings it copies exactly, and the shared
- * fixtures round-tripping on both sides are what keep the two from drifting.
+ * are siblings with separate binding types, and BodyControlBoundaryTest pins that this
+ * package depends on nothing else in Loom at all - not the other contract, and not any
+ * server API. `BodyControlCodec.kt` therefore states this wire's Json configuration
+ * for itself rather than importing the canonical `dev.loom.contract.LoomJson` whose
+ * settings it copies exactly, and the shared fixtures round-tripping on both sides are
+ * what keep the two from drifting.
  *
  * Wire tagging is internal, as it is on the other contract: [BodyRequest] and
  * [BodyResponse] are tagged on `op` with the variant's fields inlined alongside, and
@@ -25,24 +25,24 @@
  *
  * Every bound the schema states is re-checked here at decode, because nothing on
  * this wire is schema-validated at runtime - `minLength`, `maxLength`, `pattern`,
- * `minimum` and `maximum` are all rules a socket walks straight past. Two of the
- * schema's rules cannot be re-checked *here* at all, because they are facts about the
- * bytes that any parse has already destroyed by the time a value reaches an `init`: a
- * member named twice, and an explicit null. Those live in `BodyControlCodec.kt`, which
- * is why nothing may decode one of these types except through the functions there.
+ * `minimum` and `maximum` are all rules a socket walks straight past. Two schema
+ * rules need checks before a binding reaches an `init`: a duplicate member name is
+ * lost when JSON is parsed, while an explicit null survives that parse but is erased
+ * by kotlinx-serialization when `explicitNulls = false`. `BodyControlCodec.kt` checks
+ * the raw line and the parse tree at those two points, which is why nothing may decode
+ * one of these types except through the functions there.
  *
- * One rule is stated in neither place, because 2020-12 cannot express it: `stateMs`
- * can never exceed `uptimeMs`, since a process starts in a state. Both codecs enforce
- * it, and the conformance suites assert that they do.
+ * One semantic relation cannot be expressed by JSON Schema 2020-12: `stateMs` can
+ * never exceed `uptimeMs`, since a process starts in a state. Both codecs enforce it,
+ * and the conformance suites assert that they do.
  *
- * A third rule is stated in neither place either, and it is about how a number is
- * *spelled* rather than about what it is. To the schema and to `JSON.parse`, an integer
- * is any number with a zero fractional part, so `1.0` and `1e0` are `1`; kotlinx reads
- * the raw literal and would refuse the first. `IntegralNumbers.kt` is the whole of that
- * rule and is reached through the file-level `UseSerializers` below, which applies it to
- * every `Int` and `Long` on this wire at once - so a numeric field added here later
- * inherits the contract's reading rather than the library's, without having to remember
- * an annotation.
+ * Numeric values need a separate decoder rule because the schema defines an integer
+ * by value rather than spelling. To the schema and to `JSON.parse`, `1.0` and `1e0`
+ * are both `1`; kotlinx reads the raw literal and would refuse the first.
+ * `IntegralNumbers.kt` implements the schema's reading and is reached through the
+ * file-level `UseSerializers` below, which applies it to every `Int` and `Long` on this
+ * wire at once - so a numeric field added later inherits the contract's reading
+ * without having to remember an annotation.
  */
 @file:OptIn(ExperimentalSerializationApi::class)
 @file:UseSerializers(IntegralInt::class, IntegralLong::class)
@@ -74,9 +74,9 @@ private const val CONTROL_ID_MAX_CHARS = 64
  * What an id may contain, mirroring the schema's `pattern`.
  *
  * Deliberately narrow rather than merely bounded: an id is echoed into a frame and
- * into logs, so a newline would break the framing, and a path separator or a space
- * is how a local path or a machine name would arrive in something that gets written
- * down.
+ * into logs, so a newline would break the framing, and a path separator or whitespace
+ * is how a local path or a free-text transport error would arrive in something that
+ * gets written down.
  */
 private val CONTROL_ID_PATTERN = Regex("^[A-Za-z0-9._:-]+$")
 

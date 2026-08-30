@@ -51,10 +51,11 @@ import kotlin.streams.toList
  * 4. No fixture is skipped: a file this test cannot classify fails it.
  *
  * Everything here goes through the package's own decode and encode functions rather
- * than through a `Json` of its own, because two of the refusals being asserted are made
- * by those functions and not by the types: a member named twice and an explicit null are
- * facts about the bytes that a parse destroys. A test that reached past them would prove
- * the fixtures against a decoder no running process uses.
+ * than through a `Json` of its own, because two refusals are made before a binding can
+ * reach its `init`: duplicate names are found in the raw line before parsing, and nulls
+ * are found in the parse tree before kotlinx-serialization maps an optional null to an
+ * absent field. A test that reached past those checks would prove the fixtures against
+ * a decoder no running process uses.
  */
 class BodyControlConformanceTest {
     private val fixtureRoot: Path =
@@ -242,8 +243,8 @@ class BodyControlConformanceTest {
     }
 
     /**
-     * A refusal can only carry a code from the closed set, which is what keeps an
-     * exception string, a path, a machine name or a token off this wire.
+     * A refusal's error can only be a code from the closed set, which keeps an
+     * exception string, a path, a machine name or a token out of that field.
      *
      * The invalid sweep already proves the two free-text fixtures are refused; this
      * states the property they are fixtures *of*, so a future runtime reading these
@@ -385,12 +386,12 @@ class BodyControlConformanceTest {
      * well as at decode, so a runtime that builds a frame in memory and writes it out
      * cannot put on the wire what its own decoder would refuse.
      *
-     * What the bound actually rules out is a separator, whitespace, a quote, a newline or
-     * free text - which is what keeps a local path, a stack trace or a token out of a
-     * frame and out of a log. It is deliberately *not* "anything that resembles a
-     * machine": a dotted, whitespace-free token is a legal id by design, since that is the
-     * shape an ordinary agent name takes, and narrowing the pattern to refuse one would
-     * refuse legitimate names.
+     * What the bound actually rules out includes slashes, backslashes, whitespace,
+     * quotes and newlines - which keeps a local path, a credential path or an ordinary
+     * stack trace out of a frame and out of a log. It is deliberately *not* "anything
+     * that resembles a machine": a dotted, whitespace-free token is a legal id by design,
+     * since that is the shape an ordinary agent name takes, and narrowing the pattern to
+     * refuse one would refuse legitimate names.
      */
     @Test
     fun aFrameCannotBeBuiltWithAnIdAFrameMayNotCarry() {

@@ -32,8 +32,9 @@ of truth, with hand-written Rust and Kotlin bindings checked against it by
 conformance tests and CI on both runtimes.
 A second contract sits beside it, inert for now: `contract/body-control.schema.json`
 carries only whether a body process is alive, which lifecycle state it is in, and
-when to stop, with hand-written Node and Kotlin codecs held together by shared
-fixtures - the wire agreed on before either runtime speaks it. See `body/README.md`.
+when to stop, with hand-written Node and Kotlin codecs held together by a shared
+conformance corpus - the wire agreed on before either runtime speaks it. See
+`body/README.md`.
 
 Bodies are in place on top of it. An agent can be given a body in a live world,
 handed a movement intent expressed as a contract `Intent`, observed through a

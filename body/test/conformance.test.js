@@ -6,9 +6,9 @@
  * `contract/fixtures/body-control` is shared with the JVM, whose own conformance
  * test validates the same files against `contract/body-control.schema.json` and
  * decodes them with its own hand-written bindings. Neither runtime's types are
- * generated from the schema, so the fixtures are the only thing that keeps the
- * three descriptions of one wire from drifting - exactly as they are for the
- * perception/decision contract.
+ * generated from the schema, so the shared corpus is the only thing that keeps
+ * the three descriptions of one wire from drifting - exactly as the fixtures do
+ * for the perception/decision contract.
  *
  * Every fixture is used, and a fixture this file cannot classify fails the suite
  * rather than being skipped: a case added to the corpus and silently ignored here

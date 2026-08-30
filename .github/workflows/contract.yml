@@ -10,7 +10,7 @@ name: contract
 # The `body` job is the same discipline for the second contract: it runs the Node
 # half of contract/body-control.schema.json's conformance suite, whose JVM half
 # runs inside `plugin`. Neither job proves the other, which is the point - three
-# hand-written descriptions of one wire agree only because the fixtures make them.
+# hand-written descriptions of one wire agree only because the shared corpus makes them.
 #
 # The `bridge` job is the one no single suite can do alone: it starts the real
 # Rust cognition service and drives the JVM bridge against it, so a disagreement

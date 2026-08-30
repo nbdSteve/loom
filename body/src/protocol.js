@@ -25,14 +25,14 @@
  *   `encodeResponse` do it again at the one place a frame becomes bytes. The
  *   closed `error` enum bounds only the *reason* on a refusal; without this the
  *   ids beside it were free text, and an unchecked `agentId` carried a local
- *   path, a machine name or a newline through the very frame whose purpose is
+ *   path, a transport error or a newline through the very frame whose purpose is
  *   to carry none of them.
  * - **A duplicate member name is refused on the bytes.** `JSON.parse` keeps the
  *   last value and says nothing, so the question cannot be asked after the
  *   parse - and the two runtimes do not even lose it the same way.
  */
 
-/** The one protocol generation. A frame naming any other is refused, not read. */
+/** The one protocol generation. A frame naming any other is refused, not interpreted. */
 const PROTOCOL_VERSION = 1
 
 /**
@@ -48,8 +48,8 @@ const PROTOCOL_VERSION = 1
  * digits, so before it this margin was a claim about no particular number.
  *
  * It is stated here, with the rest of the protocol's bounds, rather than in the
- * reader that will enforce it: the number is a fact about the contract, so both
- * runtimes and every future framing layer have one place to read it from.
+ * Node reader that will enforce it, so the codec and its future framing layer have
+ * one exported value to use.
  * `protocol.test.js` pins that every frame the encoder can produce fits inside it
  * with room to spare, which is what makes the margin above a measurement rather
  * than a claim.
@@ -137,9 +137,9 @@ const STATUS_COUNTS = ['uptimeMs', 'stateMs', 'requestsHandled']
 
 /**
  * What an id may contain. Deliberately narrow: an id is echoed into a frame and
- * into logs, so a newline would break the framing and a path separator or a
- * space is how a local path or a machine name would arrive in something that
- * gets written down.
+ * into logs, so a newline would break the framing, and a path separator or
+ * whitespace is how a local path or a free-text transport error would arrive in
+ * something that gets written down.
  */
 const ID_PATTERN = /^[A-Za-z0-9._:-]+$/
 
@@ -384,9 +384,10 @@ function isCoherentStatus (raw) {
  * The order of the checks is load-bearing rather than tidy: a repeated member
  * name is settled on the bytes, before anything is parsed, because after the
  * parse there is nothing left to notice; then the protocol generation is settled
- * before any other field is read, because a later generation may spell the same
- * field differently and a value read under the wrong generation is worse than a
- * refusal.
+ * before any generation-specific field is interpreted, because a later generation
+ * may spell the same field differently and a value read under the wrong generation
+ * is worse than a refusal. The requestId is the deliberate exception: it is bounded
+ * first only so an unsupported-protocol refusal can be correlated.
  */
 function decodeRequest (line) {
   if (namesAMemberTwice(line)) return { ok: false, code: 'malformedFrame' }
@@ -592,7 +593,7 @@ function isFollowedByColon (text, index) {
  * The name a string literal spells, with its escapes resolved, or `undefined` if
  * it is not a literal at all.
  *
- * Resolved rather than compared as written, because `"op"` and `"op"` are
+ * Resolved rather than compared as written, because `"op"` and `"\u006fp"` are
  * one name to a parser: comparing the raw text would let a duplicate spelled the
  * second way through the very check that exists to catch it.
  */
@@ -629,7 +630,7 @@ function encodeResponse (frame) {
  * `JSON.stringify` was the bypass around every builder below, and the frame it
  * wrote was refused by this module's own decoder - which on the error path meant
  * a controller was sent a frame it could not read, carrying in its unchecked ids
- * exactly the paths and credentials the closed `error` enum exists to keep out.
+ * exactly the paths and credentials the id bounds exist to keep out.
  */
 function encodeChecked (frame, decode) {
   const line = lineFor(frame)

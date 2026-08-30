@@ -7,7 +7,7 @@ It is currently the contract and nothing else - one pure module, `src/protocol.j
 which decodes a frame, encodes a frame, and refuses everything the contract forbids.
 There is no socket here, no Mineflayer, no process to run, and nothing is wired into
 the Paper plugin.
-**This PR does not replace the Villager body**, and Loom's runtime does not know this
+**This package does not replace the Villager body**, and Loom's runtime does not know this
 package exists.
 The process that opens a loopback socket and drives a real player comes in a later
 slice; the contract lands first so both runtimes are already agreed on the wire before
@@ -42,17 +42,18 @@ than scanned, so it fails with `MODULE_NOT_FOUND`.
   the closed set, that a builder refuses what its own decoder would refuse, that a
   member named twice is refused on the bytes before anything is parsed, and that the
   three status counts are bounded against each other as well as one at a time.
-- `test/conformance.test.js` - the shared corpus. Every fixture under
-  `../contract/fixtures/body-control` is decoded, every valid one is re-encoded to
-  the same bytes, every invalid one is refused, and each is refused for the reason
-  its name gives. A fixture this file cannot classify fails the suite.
+- `test/conformance.test.js` - the shared corpus. Every valid fixture is decoded and
+  re-encoded to the same bytes, every invalid fixture is refused for the reason its
+  name gives, and the numeric-spelling cases are swept separately. A fixture this file
+  cannot classify fails the suite.
 
 ## The contract itself
 
 `../contract/body-control.schema.json` is the single source of truth, and it is a
 **separate document from `../contract/loom.schema.json`**: that one carries what an
 agent perceives and decides, this one carries only whether a body process is alive,
-which lifecycle state it is in, and when to stop. The two share no vocabulary.
+which lifecycle state it is in, and when to stop. The contracts define separate message
+types, and neither codec imports the other contract's bindings.
 
 Three hand-written descriptions of one wire, none generated from the schema:
 
@@ -62,22 +63,25 @@ Three hand-written descriptions of one wire, none generated from the schema:
 | `../plugin/src/main/kotlin/dev/loom/bodycontrol/` (`BodyControl.kt` + `BodyControlCodec.kt`) | `BodyControlConformanceTest` |
 | the schema | validated by the JVM test with a real JSON Schema validator |
 
-The fixtures are the only thing keeping them in step, which is the same discipline the
+The shared corpus is what keeps them in step, which is the same discipline the
 perception/decision contract uses and the reason for it: a generated binding would
-only prove the generator ran.
-Adding a case to the contract means adding a fixture, and both suites fail until both
-codecs follow it.
+only prove the generator ran. A schema-shaped case belongs in a valid or invalid
+fixture, and both suites fail until both codecs follow it. Numeric spellings that
+cannot round-trip to their original bytes belong in `numeric-spellings.json`, described
+below.
 
-Fixtures are stored as compact JSON on one line with **no trailing newline**, and in
-the exact key order both encoders emit - `op` first, since union tagging is internal.
-The round-trip tests compare bytes, so reformatting a fixture breaks them.
+Every fixture is compact JSON on one line with **no trailing newline**. Valid fixtures
+use the exact key order both encoders emit - `op` first on internally tagged frames.
+The valid round-trip checks and the corpus-format checks make reformatting any fixture
+fail.
 
 ## Six bounds worth knowing before changing anything
 
 **Every bound is re-checked at decode, because nothing on this wire is
 schema-validated at runtime.** `minLength`, `maxLength`, `pattern`, `minimum` and
-every `const` in the schema are rules a socket walks straight past. Each runtime
-states each bound once, for itself, and the fixtures prove the two statements agree.
+`maximum`, along with every `const` in the schema, are rules a socket walks straight
+past. Each runtime states each bound once, for itself, and the conformance corpus
+proves the two statements agree.
 
 **A frame is never encoded unchecked, so what a builder writes is what a decoder would
 accept.** There is no `encodeLine`: `encodeRequest` and `encodeResponse` feed the line
@@ -88,19 +92,19 @@ closed-set code, never the frame. The JVM half needs no equivalent, because ther
 frame is a type: every variant's `init` refuses the same bounds, so a frame that cannot
 be encoded cannot be constructed either.
 
-**Nothing that can hold a leak reaches the wire, and two separate rules are what make
-that true.** The first is that a refusal's `error` is a closed enum, never a message -
-the one place this protocol is deliberately stricter than the cognition wire's
-free-text refusal, since an exception string, a file path, a machine name or a token
-structurally cannot pass through a field that can only hold one of eleven words.
+**Refusals carry only a closed error code and bounded identifiers.** The first rule is
+that `error` is a closed enum, never a message - the one place this protocol is
+deliberately stricter than the cognition wire's free-text refusal, since an exception
+string, a file path, a machine name or a token structurally cannot pass through a field
+that can only hold one of eleven words.
 `refusal()` coerces a code it does not recognise to `malformedFrame` rather than passing
 it through.
 The second is that **every id is validated, in a built frame as well as in a decoded
 one**, because a `requestId` or an `agentId` is echoed back into a frame and written
 into logs. `ControlId` is `^[A-Za-z0-9._:-]+$`, 1 to 64 code points, so what the bound
-rules out is a separator, whitespace, a quote, a newline and free text - which is what
-keeps a POSIX or Windows path, a credential path, and a transport error quoting an
-address out of anything that gets written down.
+rules out includes slashes, backslashes, whitespace, quotes and newlines - which keeps
+a POSIX or Windows path, a credential path, and ordinary transport-error text out of
+anything that gets written down.
 It is deliberately **not** "anything that resembles a machine": a dotted,
 whitespace-free token such as `build-host-07.internal.example` **is a legal id**, since
 that is the shape an ordinary agent name takes, and narrowing the pattern to refuse one
@@ -108,19 +112,19 @@ would refuse legitimate names. Both suites sweep the five illegal shapes through
 id field of every builder, and both pin the dotted token as legal so the bound cannot
 be quietly narrowed.
 
-**Two of the schema's rules are facts about the bytes, so neither runtime can check
-them from a decoded value.** A **member named twice** never reaches JSON's data model
-at all - a parse keeps one of the two values, drops the other, and reports nothing - so
-a controller and a body process reading the same bytes could act on different agents.
-An **explicit null** is worse, because it decodes to something plausible: `requestId`
-is the one optional field on this wire, so `"requestId":null` arrives as an *absent*
-field and a refusal naming a null request became indistinguishable from one naming no
-request. Both are therefore checked on the raw line before it is parsed, or on the
-parse tree before it is decoded: `namesAMemberTwice` inside `decodeRequest` and
-`decodeResponse` here, and `BodyControlCodec.kt`'s `decodeBodyRequest` /
-`decodeBodyResponse` / `decodeBodyError` on the JVM - which is why nothing there may
-call `decodeFromString` on one of these types directly. Neither refusal repeats a byte
-of the frame, since a member name and a field value are both peer data.
+**Two schema rules need checks before binding decode has discarded the evidence.**
+A **member named twice** never reaches JSON's data model at all - a parse keeps one of
+the two values, drops the other, and reports nothing - so a controller and a body
+process reading the same bytes could act on different agents. An **explicit null**
+survives a JSON parse, but Kotlin's `explicitNulls = false` binding decode maps
+`"requestId":null` to the same absent value as an omitted `requestId`, making a refusal
+that named null indistinguishable from one that named no request.
+Both runtimes therefore scan the raw line for duplicate names. Node preserves null in
+the parsed object and rejects it during field validation; the JVM walks the parse tree
+for null before kotlinx-serialization constructs a binding. Those checks are why JVM
+callers must use `BodyControlCodec.kt`'s `decodeBodyRequest` / `decodeBodyResponse` /
+`decodeBodyError` rather than calling `decodeFromString` directly. No failure message
+repeats a member name or value from the frame, since both are peer data.
 Only one of the two can be a fixture. A null is a value the JSON Schema data model
 has, so `invalid/error-null-request-id.json` is refused by the schema and by both
 decoders like any other invalid case. A duplicate never reaches that model at all, and
@@ -158,17 +162,23 @@ therefore pinned in code on both sides, and the JVM suite asserts the *schema's*
 on the same bytes so the two readings are proven equal rather than asserted to be. A
 *fractional* value has no such problem and is an ordinary shared case,
 `invalid/response-status-fractional-count.json`.
-Two things are still refused. A fraction, however it is spelled, since `1.5e0` is no
-more a count than `1.5` is. And a literal whose cost is its point: `1e2000000000` is
-twelve characters asking for a two-billion-digit number, so both runtimes count the
-integer digits from the exponent or the scale *before* materialising anything - a bound
-on the literal's length alone would not catch that.
-**That count is taken from the *significant* digits, and neither end of a mantissa's
-padding may be charged to it.** Counting the digits the literal was *written* with
-refused `1.00000000000000000` for its trailing zeros, and counting them after the shift
-but before stripping the leading ones refused `0.0000000000000000001e19` - both
-spellings of `1`, and both of them accepted by the schema. So the bound carries no
-slack for either: it is exactly how many digits the largest legal value has.
+Each codec first caps a numeric literal at 32 characters, before doing exact arithmetic.
+JSON Schema's parsed-number data model cannot express that lexical work bound, so the
+schema owns it in its top-level description and each codec enforces it locally.
+Within that bound, two things are still refused. A fraction, however it is spelled,
+since `1.5e0` is no more a count than `1.5` is. And a literal whose cost is its point.
+That guard is two-sided: it refuses `1e2000000000` before constructing a
+two-billion-digit integer, and `1e-100000000` before exact integrality checking can
+construct a power-of-ten divisor with a hundred million digits. A bound on the
+literal's length alone catches neither.
+**The positive-side digit count uses the *significant* digits, so neither end of a
+mantissa's padding is charged to it.** Counting the digits the literal was *written*
+with refused `1.00000000000000000` for its trailing zeros, and counting them after the
+shift but before stripping the leading ones refused `0.0000000000000000001e19` - both
+spellings of `1`, and both accepted by the schema. Node's pre-materialisation ceiling
+is the exact 16 digits of `MAX_COUNT`; the JVM keeps a 20-digit conversion-work ceiling
+so representable values can reach the field's own range check. Conversion and that
+range check still enforce the same wire maximum.
 A mantissa of nothing but zeros is answered before the count and never scaled, because
 the exponent cannot change a zero: `0e2000000000` and `0e-9999999999999999999999999`
 are legal zeros with neither a number to build nor a bound to check, and the JVM needs
