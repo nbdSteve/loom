@@ -78,7 +78,7 @@ test('every operation this generation has decodes, and nothing else does', () =>
   }
 })
 
-test('the protocol generation is settled before any other field is read', () => {
+test('an unsupported protocol is refused before any generation-specific field is interpreted', () => {
   // Every generation-specific field is also wrong here. The generation is what
   // must be reported, because a later generation may spell the rest differently
   // and a field interpreted under the wrong generation is worse than a refusal.

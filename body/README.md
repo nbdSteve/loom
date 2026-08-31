@@ -1,17 +1,19 @@
-# The body-control protocol, Node side
+# The Loom body process, and the Node side of the body-control protocol
 
-This package is the Node half of Loom's **body-control** contract: the versioned,
-newline-delimited JSON protocol a body process is driven over.
+This package is two things: the **body process**, one persistent Mineflayer player
+driven over a loopback control channel, and the Node half of Loom's **body-control**
+contract, which is the versioned newline-delimited JSON protocol it is driven over.
 
-It is currently the contract and nothing else - one pure module, `src/protocol.js`,
-which decodes a frame, encodes a frame, and refuses everything the contract forbids.
-There is no socket here, no Mineflayer, no process to run, and nothing is wired into
-the Paper plugin.
-**This package does not replace the Villager body**, and Loom's runtime does not know this
-package exists.
-The process that opens a loopback socket and drives a real player comes in a later
-slice; the contract lands first so both runtimes are already agreed on the wire before
-either of them speaks it.
+**It is inert, and nothing in Loom speaks to it.**
+No Paper wiring exists yet: the plugin does not start this process, does not connect to
+its control channel, and does not know this package exists.
+**This package does not replace the Villager body.**
+`/loombody` is unchanged and the Villager body is still the only body Loom's runtime
+drives; the Paper runtime wiring, and the cutover that eventually retires the Villager,
+come in later slices.
+What lands here is the foundation both of those need: a process that can be started,
+asked how it is, and told to stop, and a contract two runtimes already agree on before
+either of them speaks it in anger.
 
 ## Build and test
 
@@ -21,8 +23,9 @@ npm ci          # installs exactly the committed lockfile
 npm run check   # lint (standard) + tests (node:test)
 ```
 
-There is no build step - the package is plain CommonJS - and no network is touched by
-the tests.
+There is no build step - the package is plain CommonJS - and no network beyond loopback
+is touched by the tests: they need no Paper server, no Minecraft account and no
+credential of any kind.
 `npm run format` applies `standard --fix`.
 
 Node 20.11 or newer, as `package.json` states.
@@ -30,12 +33,83 @@ The tests run under the built-in `node:test` runner, invoked as bare `node --tes
 on Node 25 a directory positional such as `node --test test/` is `require()`d rather
 than scanned, so it fails with `MODULE_NOT_FOUND`.
 
+## Running it against a disposable Paper server
+
+The process is configured by environment only, and every value is explicit rather than
+discovered.
+There is nothing here that reads a secret: the body logs in with `auth: 'offline'` to a
+loopback address, which is the whole of its authentication.
+
+| Variable | |
+| --- | --- |
+| `LOOM_BODY_AGENT_ID` | required. 1 to 64 of `[A-Za-z0-9._:-]` |
+| `LOOM_BODY_USERNAME` | required. 3 to 16 of `[A-Za-z0-9_]`, which is Minecraft's own rule |
+| `LOOM_BODY_MC_HOST` | default `127.0.0.1`. A loopback literal, never a name |
+| `LOOM_BODY_MC_PORT` | default 25565 |
+| `LOOM_BODY_MC_VERSION` | optional. Negotiated by Mineflayer when unset |
+| `LOOM_BODY_CONTROL_HOST` | default `127.0.0.1`. A loopback literal, never a name |
+| `LOOM_BODY_CONTROL_PORT` | required |
+
+The server it connects to must be **disposable**, in **offline mode**, and bound to
+loopback, which in `server.properties` is `online-mode=false` and
+`server-ip=127.0.0.1`.
+Offline mode is what lets a bounded username log in with no credential; it also means
+anything that can reach the port can be that player, which is why the address is a
+loopback literal and why the server is one you can throw away.
+
+```sh
+cd body
+LOOM_BODY_AGENT_ID=loom.demo.body \
+LOOM_BODY_USERNAME=loom_demo \
+LOOM_BODY_CONTROL_PORT=25585 \
+  npm start
+```
+
+Every line it writes is bounded: one lifecycle state per transition, or the name of the
+one configuration field it refused.
+A value, a path, a host name and a transport error's own text are all deliberately
+absent, because a body process's output is a log somebody keeps.
+
+Drive it over the control channel, on one connection, since a handshake is per
+connection and each `requestId` may be used once:
+
+```sh
+{ printf '{"op":"handshake","protocol":1,"requestId":"h1","agentId":"loom.demo.body"}\n'
+  sleep 1
+  printf '{"op":"status","protocol":1,"requestId":"s1","agentId":"loom.demo.body"}\n'
+  sleep 1
+  printf '{"op":"shutdown","protocol":1,"requestId":"x1","agentId":"loom.demo.body"}\n'
+  sleep 1
+} | nc 127.0.0.1 25585
+```
+
+A `status` answer carries the lifecycle state and three counts; a `shutdown` is answered
+`stopping` **before** anything closes, and then the Minecraft connection, the control
+channel and the process itself go, in that order.
+`SIGINT` and `SIGTERM` do the same thing without a frame.
+Keep a connection busier than `CONTROL_IDLE_MS` (30 s) or the body closes it with
+`timeout`, which is the protocol's own word for a controller that stopped saying
+anything.
+
 ## What is in here
 
+- `src/body.js` - the process: the configuration it refuses, the Mineflayer options it
+  chooses, the lifecycle it follows, and the bounded control server. See the rules
+  below before changing it.
+- `bin/loom-body.js` - the executable. Reads the environment, starts one body, and
+  stops it once however this process came to be ending.
 - `src/protocol.js` - every bound the contract states, and the codec that enforces
   them. It is pure: no `require`, no I/O, no clock. The bounds are declared here
-  rather than in the reader that will enforce them, because they are facts about the
-  contract and a future framing layer needs one place to read them from.
+  rather than in the reader that enforces them, because they are facts about the
+  contract and every reader of it needs one place to read them from.
+- `test/body.test.js` - the process, driven the way a controller drives it: over a real
+  loopback socket, against a fake Mineflayer client that emits exactly the events the
+  real one emits. The client is fake and the socket is not, because the two halves fail
+  in different ways - a lifecycle is Mineflayer's event order and can be stated at a
+  desk, while framing, flood behaviour and a deterministic close are socket behaviour,
+  and a mock that is not a socket cannot express them.
+- `test/entry.test.js` - the executable, run as a process, because that is the only
+  place two of its properties exist: an exit status, and a signal.
 - `test/protocol.test.js` - focused codec tests, including that the longest frame the
   encoder can produce fits well inside `MAX_FRAME_BYTES`, that an id is bounded in
   code points rather than UTF-16 units, that a refusal can only carry a code from
@@ -46,6 +120,64 @@ than scanned, so it fails with `MODULE_NOT_FOUND`.
   re-encoded to the same bytes, every invalid fixture is refused for the reason its
   name gives, and the numeric-spelling cases are swept separately. A fixture this file
   cannot classify fails the suite.
+
+## Rules the process depends on
+
+**It holds no policy, and that is what it is for.**
+The whole Mineflayer subscription is five lifecycle events - `login`, `spawn`, `death`,
+`end`, `error` - and nothing else: no tick listener, no physics, no chat, so this process
+cannot choose a meal, a threat, a resource, a target, a route, or a fight, and cannot do
+repeated work of its own.
+No action plugin is installed either, and none belongs here: pathfinder, auto-eat, PVP,
+collectblock and tool all decide things, and every one of those decisions is the mind's.
+A disconnected body is left disconnected rather than reconnected, because when and
+whether to come back is the controller's call and a reconnect loop here would be
+gameplay policy in the one place that must hold none.
+
+**`respawn: false` is set explicitly, because Mineflayer defaults it to true.**
+Left alone, coming back to life would be a decision this process took by omission, which
+is exactly the kind of decision it may not take.
+It is pinned in a test rather than trusted to the option list.
+
+**A lifecycle is not a wait for `spawn`.**
+A body that logs in already dead gets `login` then `death` with no `spawn` at all, so a
+process that reported readiness on `spawn` alone would sit in `connecting` through a
+whole death.
+Every state in `LIFECYCLE_STATES` is reached from the event that actually means it.
+
+**Only a loopback literal is accepted, to bind or to connect, and the *name*
+`localhost` is refused.**
+A name means whatever the host's resolver last said, and the one thing this process must
+be able to promise is that neither the player nor the control channel left the machine.
+
+**`bot.end` and not `bot.quit`, and the lifecycle listeners stay attached.**
+`quit` is a plugin function Mineflayer injects during login, while `end` is defined on
+the bot at construction, so a body stopped while still connecting - which is every body
+whose server is not there - had no `quit` to call and left its socket open.
+Removing the listeners on the way out is the other half of the same mistake: it takes
+Mineflayer's own `error` listener with them, after which a late client error is an
+uncaught exception rather than a disconnection.
+Leaving them attached is safe because the lifecycle is terminal at `stopping`.
+
+**A stopped body must not outlive its own shutdown, so `bin/loom-body.js` exits
+explicitly.**
+No teardown route frees the Node event loop: a real client leaves two sockets and two
+timers behind, and a body stopped before it ever logged in kept its process alive
+indefinitely with nothing to show for it.
+Everything that file says is written with `fs.writeSync`, because
+`process.stderr.write` queues into libuv when standard error is a pipe and the last
+thing a stopping body says is exactly the line that would be lost to the exit.
+
+**One bad channel is not a reason to abandon a live player.**
+A connection is closed after `MAX_REFUSALS_PER_CONNECTION` (8) refusals or
+`CONTROL_IDLE_MS` (30 s) of silence, and one connection is remembered for at most
+`MAX_TRACKED_REQUESTS` (64) request ids, past which a further id is refused
+`tooManyRequests` and never recorded - so duplicate detection stays exact for every id
+the process did accept, and a flood is bounded in bytes, in answers and in memory.
+The process itself carries on, and the control channel keeps serving other connections.
+A `shutdown` is different: it is answered before anything closes, and anything pipelined
+behind it is told `shuttingDown` on the socket it is still holding rather than served or
+dropped silently.
 
 ## The contract itself
 
