@@ -444,6 +444,33 @@ test('stopping is idempotent and terminal', async () => {
   assert.deepEqual(states, ['stopping'])
 })
 
+test('a listener that stops the body from its own terminal state stops it once', async () => {
+  // What the entry point does: `stopping` is the state it exits on, so it answers the
+  // transition by stopping. Announced before the promise existed, that re-entrant call
+  // built a second teardown and ended the client twice.
+  const bot = fakeBot()
+  // Closed over rather than passed in: nothing transitions while `createBody` runs, so
+  // the listener cannot be reached before the binding it names exists.
+  const body = createBody({
+    agentId: AGENT,
+    username: USERNAME,
+    minecraft: { host: '127.0.0.1', port: 25565 },
+    control: { host: '127.0.0.1', port: await freePort() },
+    createBot: () => bot,
+    onState: (state) => { if (state === 'stopping') body.stop() }
+  })
+  const { control } = await body.start()
+  const first = body.stop()
+  assert.equal(body.stop(), first)
+  await first
+  assert.equal(bot.ends, 1)
+  assert.equal(body.state(), 'stopping')
+  // And the channel really closed, rather than being closed twice and reopened.
+  const after = net.connect({ host: '127.0.0.1', port: control.port })
+  const [failure] = await once(after, 'error')
+  assert.equal(failure.code, 'ECONNREFUSED')
+})
+
 test('a body stopped before it ever logged in still ends its connection', async () => {
   const { body, bot } = await startedBody()
   // The state a body spends its whole life in when the server is not there, and the

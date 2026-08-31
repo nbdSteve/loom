@@ -26,9 +26,11 @@
  * What it deliberately does *not* do is decide anything. A disconnected body is left
  * disconnected rather than reconnected, since when and whether to come back is the
  * controller's call and a reconnect loop here would be gameplay policy in the one
- * place that must hold none. The two exits it does own are process lifecycle rather
- * than gameplay: a `failed` body has no connection left to control, and a signal is
- * the host asking this process to go away.
+ * place that must hold none. The exits it does own are process lifecycle rather than
+ * gameplay: a `failed` body has no connection left to control, a signal is the host
+ * asking this process to go away, and a body that has begun stopping - by whichever
+ * of those routes, or over the control channel - is a process with nothing left to do.
+ * All three end at `leave`, which is the only place this process exits from.
  */
 
 const fs = require('node:fs')
@@ -102,10 +104,23 @@ function main () {
     return
   }
 
-  /** One bounded line per transition, and the one place a state is printed. */
+  /** Whether an exit is under way, so the status that began it is the one used. */
+  let leaving = false
+
+  /**
+   * One bounded line per transition, and the one place a state is printed.
+   *
+   * Both terminal states end the process, and `stopping` is the one that matters most
+   * for how long that takes: it is the state a control-channel shutdown reaches, and
+   * left to the event loop it waited on whatever handle happened to be outstanding.
+   * A shutdown sent after the Minecraft connection had already dropped took the
+   * control channel's whole idle timeout - 30 s of a mute process still holding the
+   * username it logged in with, on a channel already refusing connections.
+   */
   function report (state) {
     say(`loom body ${body.agentId}: ${state}`)
     if (state === 'failed') leave(EXIT_FAILED)
+    if (state === 'stopping') leave(0)
   }
 
   /**
@@ -117,8 +132,15 @@ function main () {
    * show for it. A stopped body must not be able to outlive its own shutdown, so the
    * process ends once `stop` has closed everything Loom owns. Everything this file
    * says is written synchronously, so nothing is lost to exiting here.
+   *
+   * The first status wins, and the guard is what makes that true: stopping reports
+   * `stopping`, which comes back here asking to exit 0, and a failed body's own 1
+   * must not be overwritten by the shutdown it just began. `stop` hands back the same
+   * promise either way, so nothing is closed twice.
    */
   function leave (status) {
+    if (leaving) return
+    leaving = true
     body.stop().then(() => process.exit(status))
   }
 

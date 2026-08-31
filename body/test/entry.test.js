@@ -4,11 +4,12 @@
  * The entry point, run as a process, because that is the only place two of its
  * properties exist: an exit status, and a signal.
  *
- * The Minecraft server here is a socket that accepts a connection and then says
- * nothing, which is enough to hold a real Mineflayer client in its handshake for the
- * length of a test. Nothing in this file needs a Paper server, and nothing in it
- * touches a credential - the body connects in offline mode to loopback, which is the
- * whole of its authentication.
+ * The Minecraft server here is a socket, in one of two shapes: one that accepts a
+ * connection and says nothing, which holds a real Mineflayer client in its handshake
+ * for the length of a test, and one that accepts and then ends it, which is how a
+ * client is made to have already disconnected. Nothing in this file needs a Paper
+ * server, and nothing in it touches a credential - the body connects in offline mode
+ * to loopback, which is the whole of its authentication.
  */
 
 const assert = require('node:assert/strict')
@@ -18,7 +19,22 @@ const { once } = require('node:events')
 const { spawn } = require('node:child_process')
 const { test } = require('node:test')
 
+const { CONTROL_IDLE_MS } = require('../src/body')
+
 const ENTRY = path.join(__dirname, '..', 'bin', 'loom-body.js')
+
+const AGENT = 'loom.test.body'
+
+/**
+ * How long a shutdown is allowed to take to become an exited process.
+ *
+ * Generous against the 11 ms a real run measured, and decisively inside
+ * `CONTROL_IDLE_MS`, which is the handle a shutdown used to wait out.
+ */
+const PROMPT_EXIT_MS = 5_000
+
+/** The sentinel a process that did not exit inside its budget is reported as. */
+const NEVER_EXITED = 'did not exit'
 
 /** A port nothing is listening on. */
 async function freePort () {
@@ -27,6 +43,30 @@ async function freePort () {
   const { port } = probe.address()
   await new Promise((resolve) => probe.close(resolve))
   return port
+}
+
+/**
+ * A server that accepts a connection and then ends it, the way a server that kicks a
+ * player does: a clean FIN and no error, which reaches a Mineflayer client as `end`
+ * and so reaches the body as `disconnected` rather than `failed`.
+ */
+async function droppingServer () {
+  const held = []
+  const server = net.createServer((socket) => {
+    held.push(socket)
+    socket.on('error', () => {})
+    socket.end()
+  })
+  await new Promise((resolve) => server.listen({ host: '127.0.0.1', port: 0 }, resolve))
+  return {
+    port: server.address().port,
+    async close () {
+      // Destroyed rather than left ended: a FIN only half-closes, so the connection
+      // stays in the server's own list and `close` would never call back.
+      for (const socket of held) socket.destroy()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }
 }
 
 /** A server that accepts a connection and answers nothing. */
@@ -56,6 +96,47 @@ function run (env) {
     child,
     said: () => said,
     ended: once(child, 'exit')
+  }
+}
+
+/** Waits for a line matching `pattern` to be said, or gives up. */
+async function saying (started, pattern, attempts = 250) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (pattern.test(started.said())) return true
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  return false
+}
+
+/** A controller on the body's control channel: whole frames out, whole frames back. */
+async function controlling (port) {
+  const socket = net.connect({ host: '127.0.0.1', port })
+  socket.setEncoding('utf8')
+  socket.on('error', () => {})
+  await once(socket, 'connect')
+  const taken = []
+  const waiting = []
+  let pending = ''
+  socket.on('data', (chunk) => {
+    pending += chunk
+    let end = pending.indexOf('\n')
+    while (end !== -1) {
+      const line = pending.slice(0, end)
+      pending = pending.slice(end + 1)
+      if (waiting.length > 0) waiting.shift()(line)
+      else taken.push(line)
+      end = pending.indexOf('\n')
+    }
+  })
+  return {
+    async answer (op, requestId) {
+      socket.write(JSON.stringify({ op, protocol: 1, requestId, agentId: AGENT }) + '\n')
+      return JSON.parse(await new Promise((resolve) => {
+        if (taken.length > 0) resolve(taken.shift())
+        else waiting.push(resolve)
+      }))
+    },
+    stop: () => socket.destroy()
   }
 }
 
@@ -100,6 +181,48 @@ test('a control port already taken is refused without naming the address', async
     assert.equal(started.said().includes(String(taken.address().port)), false)
   } finally {
     await new Promise((resolve) => taken.close(resolve))
+  }
+})
+
+test('a shutdown after the client has already ended exits promptly', async () => {
+  // The path a real run found: the Minecraft connection drops first, and only then is
+  // the body asked to shut down. Left to the event loop draining, that took the whole
+  // of `CONTROL_IDLE_MS` - a mute process holding its username for 30 s on a control
+  // channel already refusing connections.
+  assert.ok(PROMPT_EXIT_MS < CONTROL_IDLE_MS, 'the budget must be inside the bound')
+  const server = await droppingServer()
+  const control = await freePort()
+  const started = run({
+    LOOM_BODY_AGENT_ID: AGENT,
+    LOOM_BODY_USERNAME: 'loom_test',
+    LOOM_BODY_MC_HOST: '127.0.0.1',
+    LOOM_BODY_MC_PORT: String(server.port),
+    // Stated rather than negotiated, because negotiating it takes a server-list ping
+    // and this socket answers nothing.
+    LOOM_BODY_MC_VERSION: '1.21.1',
+    LOOM_BODY_CONTROL_PORT: String(control)
+  })
+  try {
+    assert.ok(await listening(control), 'the control channel never opened')
+    assert.ok(await saying(started, /: disconnected/), 'the client never ended')
+    const peer = await controlling(control)
+    assert.equal((await peer.answer('handshake', 'h1')).op, 'handshake')
+    const accepted = await peer.answer('shutdown', 'x1')
+    assert.equal(accepted.state, 'stopping')
+    peer.stop()
+
+    const status = await Promise.race([
+      started.ended.then(([exited]) => exited),
+      new Promise((resolve) => setTimeout(() => resolve(NEVER_EXITED), PROMPT_EXIT_MS))
+    ])
+    // Raced rather than merely timed, so a body that goes back to waiting out a handle
+    // fails this in seconds instead of holding the suite for the whole of the bound.
+    assert.equal(status, 0, `exited ${status} within ${PROMPT_EXIT_MS} ms`)
+    assert.equal(started.said().match(/stopping/g).length, 1)
+    assert.equal(await listening(control, 1), false)
+  } finally {
+    started.child.kill('SIGKILL')
+    await server.close()
   }
 })
 

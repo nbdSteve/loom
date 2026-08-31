@@ -283,19 +283,26 @@ function createBody (options) {
    * terminal state is emitted by the first transition, so a repeated call reports
    * nothing a second time and hands back the same promise rather than closing
    * anything twice.
+   *
+   * `stopped` is in place *before* that transition is announced, because a listener
+   * may answer `stopping` by stopping again - the entry point does exactly that, to
+   * exit - and a re-entrant call has to be handed this same promise. Announced first,
+   * it would see no promise yet and close everything a second time.
    */
   function stop () {
     if (stopped !== undefined) return stopped
     closing = true
+    let settle
+    stopped = new Promise((resolve) => { settle = resolve })
     transition('stopping')
-    stopped = (async () => {
+    settle((async () => {
       // Closed before the sockets so nothing new is accepted while the open ones
       // are still being flushed.
       const closed = new Promise((resolve) => server.close(() => resolve()))
       for (const socket of [...sockets]) closeSocket(socket)
       quitBot()
       await closed
-    })()
+    })())
     return stopped
   }
 

@@ -46,7 +46,7 @@ loopback address, which is the whole of its authentication.
 | `LOOM_BODY_USERNAME` | required. 3 to 16 of `[A-Za-z0-9_]`, which is Minecraft's own rule |
 | `LOOM_BODY_MC_HOST` | default `127.0.0.1`. A loopback literal, never a name |
 | `LOOM_BODY_MC_PORT` | default 25565 |
-| `LOOM_BODY_MC_VERSION` | optional. Negotiated by Mineflayer when unset |
+| `LOOM_BODY_MC_VERSION` | optional. Negotiated by Mineflayer when unset, which needs a server-list ping |
 | `LOOM_BODY_CONTROL_HOST` | default `127.0.0.1`. A loopback literal, never a name |
 | `LOOM_BODY_CONTROL_PORT` | required |
 
@@ -56,6 +56,16 @@ loopback, which in `server.properties` is `online-mode=false` and
 Offline mode is what lets a bounded username log in with no credential; it also means
 anything that can reach the port can be that player, which is why the address is a
 loopback literal and why the server is one you can throw away.
+
+**Set `LOOM_BODY_MC_VERSION` unless the server answers a server-list ping.**
+With no version configured, Mineflayer negotiates one by pinging the server first, so a
+server with `enable-status=false` resets that ping and the login never happens.
+Because everything this process says is bounded, all an operator gets for it is
+`failed`, with no attempt recorded on the server side either - a real run lost its first
+attempt to exactly this and had to diagnose it with a separate probe.
+Naming the version (`LOOM_BODY_MC_VERSION=1.21.1`) skips the ping altogether and needs
+nothing of the server; `enable-status=true` is the other way, and the more fragile one,
+since it is a setting a hardened disposable server is likely to have turned off.
 
 ```sh
 cd body
@@ -164,6 +174,17 @@ explicitly.**
 No teardown route frees the Node event loop: a real client leaves two sockets and two
 timers behind, and a body stopped before it ever logged in kept its process alive
 indefinitely with nothing to show for it.
+**Every route out therefore ends at `leave`, including a `stopping` reached over the
+control channel**, and the first status given to it is the one the process exits with.
+Reaching `leave` only from `failed` and from a signal was not a smaller version of that
+rule but a different one: a shutdown then had to wait for whatever handle happened to be
+outstanding, and a real run measured a shutdown sent after the Minecraft connection had
+already dropped taking the whole of `CONTROL_IDLE_MS` - 30 s of a mute process holding
+the username it logged in with, on a control channel already refusing connections -
+against 11 ms for the same shutdown from `ready`.
+That is why `createBody`'s `stop` puts its promise in place *before* announcing
+`stopping`: the entry point answers that transition by stopping, and a listener that
+re-enters must be handed the same promise rather than close everything a second time.
 Everything that file says is written with `fs.writeSync`, because
 `process.stderr.write` queues into libuv when standard error is a pipe and the last
 thing a stopping body says is exactly the line that would be lost to the exit.
