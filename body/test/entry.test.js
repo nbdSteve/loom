@@ -22,6 +22,7 @@ const { test } = require('node:test')
 const { CONTROL_IDLE_MS } = require('../src/body')
 
 const ENTRY = path.join(__dirname, '..', 'bin', 'loom-body.js')
+const FAULTS = path.join(__dirname, 'fixtures', 'faults.js')
 
 const AGENT = 'loom.test.body'
 
@@ -84,8 +85,8 @@ async function silentServer () {
 }
 
 /** Runs the entry point, collecting everything it says. */
-function run (env) {
-  const child = spawn(process.execPath, [ENTRY], {
+function run (env, nodeArguments = []) {
+  const child = spawn(process.execPath, [...nodeArguments, ENTRY], {
     env: { ...process.env, ...env },
     stdio: ['ignore', 'pipe', 'pipe']
   })
@@ -166,6 +167,33 @@ test('a configuration it will not run is refused by field name, and nothing else
   assert.equal(started.said(), 'the loom body refuses this configuration: agentId\n')
 })
 
+test('an unexpected startup failure reports only a closed code', async () => {
+  const started = run({
+    LOOM_BODY_AGENT_ID: AGENT,
+    LOOM_BODY_USERNAME: 'loom_test',
+    LOOM_BODY_CONTROL_PORT: String(await freePort()),
+    LOOM_BODY_TEST_FAULT: 'mineflayer-load'
+  }, ['--require', FAULTS])
+  const [status] = await started.ended
+  assert.equal(status, 1)
+  assert.equal(started.said(), 'the loom body could not start: unavailable\n')
+})
+
+test('an unknown control startup code is replaced by the closed fallback', async () => {
+  const started = run({
+    LOOM_BODY_AGENT_ID: AGENT,
+    LOOM_BODY_USERNAME: 'loom_test',
+    LOOM_BODY_CONTROL_PORT: String(await freePort()),
+    LOOM_BODY_TEST_FAULT: 'control-listen'
+  }, ['--require', FAULTS])
+  const [status] = await started.ended
+  assert.equal(status, 2)
+  assert.equal(
+    started.said(),
+    `the loom body could not open its control channel: unavailable\nloom body ${AGENT}: stopping\n`
+  )
+})
+
 test('a control port already taken is refused without naming the address', async () => {
   const taken = net.createServer()
   await new Promise((resolve) => taken.listen({ host: '127.0.0.1', port: 0 }, resolve))
@@ -181,6 +209,30 @@ test('a control port already taken is refused without naming the address', async
     assert.equal(started.said().includes(String(taken.address().port)), false)
   } finally {
     await new Promise((resolve) => taken.close(resolve))
+  }
+})
+
+test('a post-bind control error takes the bounded terminal route', async () => {
+  const server = await silentServer()
+  const started = run({
+    LOOM_BODY_AGENT_ID: AGENT,
+    LOOM_BODY_USERNAME: 'loom_test',
+    LOOM_BODY_MC_HOST: '127.0.0.1',
+    LOOM_BODY_MC_PORT: String(server.port),
+    LOOM_BODY_MC_VERSION: '1.21.1',
+    LOOM_BODY_CONTROL_PORT: String(await freePort()),
+    LOOM_BODY_TEST_FAULT: 'control-accept'
+  }, ['--require', FAULTS])
+  try {
+    const [status] = await started.ended
+    assert.equal(status, 1)
+    assert.equal(
+      started.said(),
+      `loom body ${AGENT}: failed\nloom body ${AGENT}: stopping\n`
+    )
+  } finally {
+    started.child.kill('SIGKILL')
+    await server.close()
   }
 })
 

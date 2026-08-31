@@ -18,6 +18,7 @@ const { once } = require('node:events')
 const { test } = require('node:test')
 
 const {
+  MAX_CONTROL_CONNECTIONS,
   MAX_REFUSALS_PER_CONNECTION,
   createBody
 } = require('../src/body')
@@ -268,6 +269,48 @@ test('a status report answers the correlated request that asked for it', async (
   }
 })
 
+test('a status snapshot samples its clock once', async () => {
+  let current = 1_000
+  let samples = 0
+  const { body, port } = await startedBody({
+    now: () => {
+      samples += 1
+      return current
+    }
+  })
+  const peer = await handshaken(port)
+  try {
+    assert.equal(samples, 1)
+    current = 1_250
+    const report = await peer.answer(request('status', 's1'))
+    assert.equal(samples, 2)
+    assert.equal(report.uptimeMs, 250)
+    assert.equal(report.stateMs, 250)
+  } finally {
+    peer.stop()
+    await body.stop()
+  }
+})
+
+test('a backward wall-clock correction cannot reduce status durations', async () => {
+  const wallClock = Date.now
+  const { body, port } = await startedBody()
+  const peer = await handshaken(port)
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const before = await peer.answer(request('status', 's1'))
+    assert.ok(before.uptimeMs > 0)
+    Date.now = () => 0
+    const after = await peer.answer(request('status', 's2'))
+    assert.ok(after.uptimeMs >= before.uptimeMs)
+    assert.ok(after.stateMs >= before.stateMs)
+  } finally {
+    Date.now = wallClock
+    peer.stop()
+    await body.stop()
+  }
+})
+
 test('a handshake reports the body it is a handshake with', async () => {
   const { body, port } = await startedBody()
   const peer = controller(port)
@@ -380,6 +423,37 @@ test('a silent connection is closed with the protocol word for it', async () => 
     await peer.closed
   } finally {
     peer.stop()
+    await body.stop()
+  }
+})
+
+test('control connection admission is bounded without ending the body', async () => {
+  const { body, port } = await startedBody()
+  const admitted = []
+  let overflow
+  let replacement
+  try {
+    for (let count = 0; count < MAX_CONTROL_CONNECTIONS; count += 1) {
+      admitted.push(await handshaken(port))
+    }
+
+    overflow = controller(port)
+    await overflow.connected
+    const refused = JSON.parse(await overflow.next())
+    assert.equal(refused.error, 'tooManyRequests')
+    assert.equal('requestId' in refused, false)
+    await overflow.closed
+    assert.equal(body.state(), 'connecting')
+
+    const released = admitted.shift()
+    released.stop()
+    await released.closed
+    await new Promise((resolve) => setImmediate(resolve))
+    replacement = await handshaken(port)
+  } finally {
+    overflow?.stop()
+    replacement?.stop()
+    for (const peer of admitted) peer.stop()
     await body.stop()
   }
 })
@@ -506,16 +580,27 @@ test('only a loopback literal is accepted, to bind or to connect', () => {
   for (const host of ['127.0.0.1', '127.1.2.3', '::1']) {
     assert.doesNotThrow(() => wherever(host))
   }
-  for (const host of ['localhost', '0.0.0.0', '10.0.0.1', '::', '127.0.0.256', '']) {
+  for (const host of [
+    'localhost',
+    '0.0.0.0',
+    '10.0.0.1',
+    '::',
+    '127.0.0.256',
+    '127.099.099.099',
+    '127.0.0.01',
+    ''
+  ]) {
     // A name is refused rather than resolved: what it means is whatever the host's
     // resolver last said.
     assert.throws(() => wherever(host), /minecraftHost$/)
   }
-  assert.throws(() => createBody({
-    ...ok,
-    minecraft: { host: '127.0.0.1', port: 25565 },
-    control: { host: 'localhost', port: 25575 }
-  }), /controlHost$/)
+  for (const host of ['localhost', '127.099.099.099']) {
+    assert.throws(() => createBody({
+      ...ok,
+      minecraft: { host: '127.0.0.1', port: 25565 },
+      control: { host, port: 25575 }
+    }), /controlHost$/)
+  }
 })
 
 test('a configuration is refused by field name and never by value', () => {

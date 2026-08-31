@@ -28,7 +28,7 @@ is touched by the tests: they need no Paper server, no Minecraft account and no
 credential of any kind.
 `npm run format` applies `standard --fix`.
 
-Node 20.11 or newer, as `package.json` states.
+Node 22 or newer, as `package.json` states.
 The tests run under the built-in `node:test` runner, invoked as bare `node --test`:
 on Node 25 a directory positional such as `node --test test/` is `require()`d rather
 than scanned, so it fails with `MODULE_NOT_FOUND`.
@@ -75,8 +75,8 @@ LOOM_BODY_CONTROL_PORT=25585 \
   npm start
 ```
 
-Every line it writes is bounded: one lifecycle state per transition, or the name of the
-one configuration field it refused.
+Every line it writes is bounded: one lifecycle state per transition, the name of the
+one configuration field it refused, or a closed startup code.
 A value, a path, a host name and a transport error's own text are all deliberately
 absent, because a body process's output is a log somebody keeps.
 
@@ -190,11 +190,8 @@ Everything that file says is written with `fs.writeSync`, because
 thing a stopping body says is exactly the line that would be lost to the exit.
 
 **One bad channel is not a reason to abandon a live player.**
-A connection is closed after `MAX_REFUSALS_PER_CONNECTION` (8) refusals or
-`CONTROL_IDLE_MS` (30 s) of silence, and one connection is remembered for at most
-`MAX_TRACKED_REQUESTS` (64) request ids, past which a further id is refused
-`tooManyRequests` and never recorded - so duplicate detection stays exact for every id
-the process did accept, and a flood is bounded in bytes, in answers and in memory.
+The process admits at most `MAX_CONTROL_CONNECTIONS` (32) control connections at once, and an excess connection is refused `tooManyRequests` and closed.
+A connection is closed after `MAX_REFUSALS_PER_CONNECTION` (8) refusals or `CONTROL_IDLE_MS` (30 s) of silence, and one connection is remembered for at most `MAX_TRACKED_REQUESTS` (64) request ids, past which a further id is refused `tooManyRequests` and never recorded - so duplicate detection stays exact for every id the process did accept, and a flood is bounded in bytes, in answers and in memory.
 The process itself carries on, and the control channel keeps serving other connections.
 A `shutdown` is different: it is answered before anything closes, and anything pipelined
 behind it is told `shuttingDown` on the socket it is still holding rather than served or

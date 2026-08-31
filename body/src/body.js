@@ -29,8 +29,9 @@
  * - **Every frame is refused with a closed code and bounded ids, and the bounds are
  *   the protocol's own.** This module adds only the bounds a *socket* needs, which
  *   `protocol.js` cannot state because it has no socket: how long an unterminated
- *   line may grow, how many request ids one connection may be remembered for, how
- *   many refusals a connection may earn, and how long a silent one may hold.
+ *   line may grow, how many connections may be admitted, how many request ids one
+ *   connection may be remembered for, how many refusals a connection may earn, and
+ *   how long a silent one may hold.
  * - **Shutdown is deterministic and idempotent.** `stop` returns the same promise
  *   however often it is called, the terminal state is emitted exactly once, and the
  *   response to a correlated shutdown is flushed before its socket is destroyed -
@@ -39,6 +40,7 @@
  */
 
 const net = require('node:net')
+const { performance } = require('node:perf_hooks')
 
 const {
   LIFECYCLE_STATES,
@@ -55,6 +57,9 @@ const {
 
 /** Every frame this generation ends with, and the byte a reader splits on. */
 const FRAME_TERMINATOR = '\n'
+
+/** Most control connections the process admits at once. */
+const MAX_CONTROL_CONNECTIONS = 32
 
 /**
  * Most request ids one control connection is remembered for.
@@ -83,8 +88,8 @@ const MAX_REFUSALS_PER_CONNECTION = 8
  *
  * This is the one place the protocol's `timeout` code is earned: a socket that
  * opens and then holds is indistinguishable from a controller that has gone away,
- * and an unbounded number of those is an unbounded number of handles. The socket's
- * own idle timer does the counting, so nothing is left behind when it fires.
+ * and every admitted handle needs a bounded lifetime. The socket's own idle timer
+ * does the counting, so nothing is left behind when it fires.
  */
 const CONTROL_IDLE_MS = 30_000
 
@@ -110,6 +115,13 @@ const CONFIGURATION_FIELDS = Object.freeze([
   'controlPort'
 ])
 
+class ConfigurationRefusal extends Error {
+  constructor (field) {
+    super(`${UNCONFIGURED}: ${field}`)
+    this.name = 'ConfigurationRefusal'
+  }
+}
+
 /** Highest port a socket can be asked for. */
 const MAX_PORT = 65535
 
@@ -117,10 +129,7 @@ const MAX_PORT = 65535
 function isLoopbackAddress (host) {
   if (typeof host !== 'string') return false
   if (host === '::1') return true
-  const octets = host.split('.')
-  if (octets.length !== 4) return false
-  if (!octets.every((octet) => /^\d{1,3}$/.test(octet) && Number(octet) <= 255)) return false
-  return octets[0] === '127'
+  return net.isIP(host) === 4 && host.split('.')[0] === '127'
 }
 
 /** Whether `port` is a port a socket can actually be asked for. */
@@ -138,7 +147,7 @@ function isPort (port) {
  */
 function checkedConfiguration ({ agentId, username, minecraft, control }) {
   const refuse = (field) => {
-    throw new Error(`${UNCONFIGURED}: ${field}`)
+    throw new ConfigurationRefusal(field)
   }
   if (!isControlId(agentId)) refuse('agentId')
   if (!isUsername(username)) refuse('username')
@@ -195,7 +204,7 @@ function createBody (options) {
   const { agentId, username, control } = configuration
   // `??` short-circuits, so Mineflayer is required only by a body that will use it.
   const createBot = options.createBot ?? require('mineflayer').createBot
-  const now = options.now ?? (() => Date.now())
+  const now = options.now ?? (() => performance.now())
   const onState = options.onState ?? (() => {})
   // Injected for the same reason the clock is: a bound is only proven by being reached.
   const idleMs = options.idleMs ?? CONTROL_IDLE_MS
@@ -206,12 +215,14 @@ function createBody (options) {
   let requestsHandled = 0
   let bot
   let stopped
+  let rejectStart
   // Set the moment a shutdown is accepted, which is *before* anything is torn down:
   // a controller that pipelined another request behind its shutdown is refused rather
   // than served, and gets that refusal on the socket it is still holding.
   let closing = false
   const sockets = new Set()
   const server = net.createServer({ allowHalfOpen: false }, (socket) => accept(socket))
+  server.on('error', failControlServer)
 
   /**
    * Moves to `next`, unless the process is already stopping.
@@ -230,15 +241,27 @@ function createBody (options) {
 
   /** The three numbers a status report carries, measured together. */
   function snapshot () {
-    const uptimeMs = Math.max(0, Math.trunc(now() - startedAt))
+    const sampledAt = now()
+    const uptimeMs = Math.max(0, Math.trunc(sampledAt - startedAt))
     return {
       state,
       // Never more than the uptime, which is the coherence rule the protocol
       // enforces: the process has been in this state for part of its own life.
-      stateMs: Math.min(uptimeMs, Math.max(0, Math.trunc(now() - stateSince))),
+      stateMs: Math.min(uptimeMs, Math.max(0, Math.trunc(sampledAt - stateSince))),
       uptimeMs,
       requestsHandled
     }
+  }
+
+  function failControlServer (failure) {
+    if (rejectStart !== undefined) {
+      const reject = rejectStart
+      rejectStart = undefined
+      reject(failure)
+      return
+    }
+    transition('failed')
+    stop()
   }
 
   /**
@@ -262,13 +285,18 @@ function createBody (options) {
   /** Binds the control channel, then opens the Minecraft connection. */
   async function start () {
     await new Promise((resolve, reject) => {
-      server.once('error', reject)
+      rejectStart = reject
       // Bound to a literal loopback address, checked above: this channel is the
       // process's whole control surface and must not be reachable off the host.
-      server.listen({ host: control.host, port: control.port }, () => {
-        server.removeListener('error', reject)
-        resolve()
-      })
+      try {
+        server.listen({ host: control.host, port: control.port }, () => {
+          rejectStart = undefined
+          resolve()
+        })
+      } catch (failure) {
+        rejectStart = undefined
+        reject(failure)
+      }
     })
     bot = createBot(botOptionsFor(configuration))
     follow(bot)
@@ -345,16 +373,21 @@ function createBody (options) {
    * watching its connection drop and having to guess.
    */
   function closeSocket (socket) {
-    sockets.delete(socket)
-    if (socket.destroyed) return
+    if (socket.destroyed || socket.writableEnded) return
     socket.end(() => socket.destroy())
   }
 
   /** Takes one control connection, with every per-connection bound it has. */
   function accept (socket) {
-    sockets.add(socket)
     const session = { pending: '', seen: new Set(), refusals: 0, handshaken: false }
     socket.setNoDelay(true)
+    socket.on('error', () => closeSocket(socket))
+    socket.on('close', () => sockets.delete(socket))
+    if (sockets.size >= MAX_CONTROL_CONNECTIONS) {
+      refuse(socket, session, { code: 'tooManyRequests', close: true })
+      return
+    }
+    sockets.add(socket)
     socket.setTimeout(idleMs)
     socket.on('timeout', () => {
       // A silent peer is refused with the protocol's own word for it, rather than
@@ -364,8 +397,6 @@ function createBody (options) {
     })
     // A control channel is not a reason to fail: a peer that resets its connection
     // has said nothing about the player.
-    socket.on('error', () => closeSocket(socket))
-    socket.on('close', () => sockets.delete(socket))
     socket.setEncoding('utf8')
     socket.on('data', (chunk) => receive(socket, session, chunk))
   }
@@ -467,10 +498,10 @@ function createBody (options) {
    * Refuses one frame, and closes the connection once it has earned enough
    * refusals. Returns whether the connection is still worth reading.
    */
-  function refuse (socket, session, { code, requestId }) {
+  function refuse (socket, session, { code, requestId, close = false }) {
     write(socket, refusal({ requestId, agentId, code }))
     session.refusals += 1
-    if (code === 'frameTooLarge' || session.refusals >= MAX_REFUSALS_PER_CONNECTION) {
+    if (close || code === 'frameTooLarge' || session.refusals >= MAX_REFUSALS_PER_CONNECTION) {
       closeSocket(socket)
       return false
     }
@@ -496,9 +527,11 @@ function createBody (options) {
 module.exports = {
   CONTROL_IDLE_MS,
   LIFECYCLE_STATES,
+  MAX_CONTROL_CONNECTIONS,
   MAX_REFUSALS_PER_CONNECTION,
   MAX_TRACKED_REQUESTS,
   CONFIGURATION_FIELDS,
+  ConfigurationRefusal,
   botOptionsFor,
   createBody,
   isLoopbackAddress

@@ -8,16 +8,17 @@ build a small society together.
 
 ## Repository layout
 
-This is a monorepo with two runtimes, shared contracts, and the research record:
+This is a monorepo with three runtimes, shared contracts, and the research record:
 
 - `plugin/` - the Kotlin Paper plugin: the physical world and the agent bodies.
 - `cognition/` - the Rust cognition service: the agent minds.
-- `contract/` - the shared schemas: the perception/decision contract exchanged
-  between plugin and cognition, and the body-control contract for a future
-  player body.
-- `body/` - the Node half of the body-control contract; a codec only today,
-  with no process to run. See `body/README.md`.
+- `body/` - the runnable Node Mineflayer player-body process and its body-control codec.
+- `contract/` - the shared schemas: the perception/decision contract exchanged between plugin and cognition, and the body-control contract for the player body.
 - `research/` - one directory per experiment; see `research/README.md`, which makes everything there append-only.
+
+The Node body process is runnable but inert in Loom.
+The Paper plugin does not start it or connect to it, `/loombody` still drives the Villager body, and replacing that body is a later slice.
+See `body/README.md`.
 
 The body exposes only a bounded perception to the mind, and the mind never
 reaches directly into world state. Cognition is event-driven, never per-tick, and
@@ -30,11 +31,9 @@ its full perception, reasoning, action, and result.
 The shared contract is in place: `contract/loom.schema.json` is its single source
 of truth, with hand-written Rust and Kotlin bindings checked against it by
 conformance tests and CI on both runtimes.
-A second contract sits beside it, inert for now: `contract/body-control.schema.json`
-carries only whether a body process is alive, which lifecycle state it is in, and
-when to stop, with hand-written Node and Kotlin codecs held together by a shared
-conformance corpus - the wire agreed on before either runtime speaks it. See
-`body/README.md`.
+A second contract sits beside it: `contract/body-control.schema.json` carries only whether a body process is alive, which lifecycle state it is in, and when to stop.
+The runnable Node process speaks it over loopback, while hand-written Node and Kotlin codecs are held together by a shared conformance corpus.
+Loom's Paper runtime deliberately does not speak it yet.
 
 Bodies are in place on top of it. An agent can be given a body in a live world,
 handed a movement intent expressed as a contract `Intent`, observed through a

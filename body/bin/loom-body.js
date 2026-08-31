@@ -19,9 +19,9 @@
  *   LOOM_BODY_CONTROL_PORT    required
  *
  * Everything this file writes is bounded: a lifecycle state from the protocol's own
- * closed set, or the name of the one configuration field that was refused. Neither
- * a value, a path, a host name nor a transport error's own text is ever printed,
- * because a body process's output is a log somebody keeps.
+ * closed set, the name of one refused configuration field, or a closed startup code.
+ * Neither a value, a path, a host name nor a transport error's own text is ever
+ * printed, because a body process's output is a log somebody keeps.
  *
  * What it deliberately does *not* do is decide anything. A disconnected body is left
  * disconnected rather than reconnected, since when and whether to come back is the
@@ -35,7 +35,7 @@
 
 const fs = require('node:fs')
 
-const { createBody } = require('../src/body')
+const { ConfigurationRefusal, createBody } = require('../src/body')
 
 /** The file descriptor every line here is written to, synchronously. See `say`. */
 const STANDARD_ERROR = 2
@@ -51,6 +51,16 @@ const DEFAULT_MINECRAFT_PORT = 25565
 
 /** Loopback, spelled as an address rather than as a name a resolver answers for. */
 const DEFAULT_LOOPBACK_HOST = '127.0.0.1'
+
+/** The fixed code for a startup failure with no safe, recognised code. */
+const UNAVAILABLE = 'unavailable'
+
+/** Control-channel startup codes that may be written. */
+const CONTROL_CHANNEL_FAILURE_CODES = Object.freeze([
+  'EACCES',
+  'EADDRINUSE',
+  'EADDRNOTAVAIL'
+])
 
 /**
  * Reads a port from the environment.
@@ -79,6 +89,12 @@ function say (line) {
   } catch {}
 }
 
+function controlChannelFailureCode (failure) {
+  return CONTROL_CHANNEL_FAILURE_CODES.includes(failure?.code)
+    ? failure.code
+    : UNAVAILABLE
+}
+
 function main () {
   const env = process.env
   let body
@@ -97,10 +113,14 @@ function main () {
       },
       onState: (state) => report(state)
     })
-  } catch (unconfigured) {
-    // Bounded by construction: `createBody` throws only the field's own name.
-    say(unconfigured.message)
-    process.exitCode = EXIT_UNCONFIGURED
+  } catch (failure) {
+    if (failure instanceof ConfigurationRefusal) {
+      say(failure.message)
+      process.exitCode = EXIT_UNCONFIGURED
+    } else {
+      say(`the loom body could not start: ${UNAVAILABLE}`)
+      process.exitCode = EXIT_FAILED
+    }
     return
   }
 
@@ -151,7 +171,7 @@ function main () {
   body.start().catch((failure) => {
     // A control channel that will not bind is a configuration this process cannot
     // run. The code is bounded; the message would be the address it tried.
-    say(`the loom body could not open its control channel: ${failure.code ?? 'unavailable'}`)
+    say(`the loom body could not open its control channel: ${controlChannelFailureCode(failure)}`)
     leave(EXIT_UNCONFIGURED)
   })
 }
