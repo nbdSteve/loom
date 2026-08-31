@@ -14,6 +14,27 @@ if (mode === 'mineflayer-load') {
   }
 }
 
+if (mode === 'client-callback' || mode === 'client-rejection') {
+  const Module = require('node:module')
+  const load = Module._load
+  Module._load = function (request) {
+    const loaded = load.apply(this, arguments)
+    if (request !== 'mineflayer') return loaded
+    Module._load = load
+    const createBot = loaded.createBot
+    loaded.createBot = function (...parameters) {
+      const bot = createBot.apply(this, parameters)
+      bot.on('connect', () => {
+        const failure = new Error('CLIENT_CALLBACK_MARKER /private/loom/client-callback.js')
+        if (mode === 'client-callback') throw failure
+        Promise.reject(failure)
+      })
+      return bot
+    }
+    return loaded
+  }
+}
+
 if (mode === 'control-listen' || mode === 'control-accept') {
   const net = require('node:net')
   const createServer = net.createServer

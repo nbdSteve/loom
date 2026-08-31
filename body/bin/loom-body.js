@@ -35,8 +35,6 @@
 
 const fs = require('node:fs')
 
-const { ConfigurationRefusal, createBody } = require('../src/body')
-
 /** The file descriptor every line here is written to, synchronously. See `say`. */
 const STANDARD_ERROR = 2
 
@@ -95,9 +93,73 @@ function controlChannelFailureCode (failure) {
     : UNAVAILABLE
 }
 
+let body
+let leaving = false
+
+/**
+ * One bounded line per transition, and the one place a state is printed.
+ *
+ * Both terminal states end the process, and `stopping` is the one that matters most
+ * for how long that takes: it is the state a control-channel shutdown reaches, and
+ * left to the event loop it waited on whatever handle happened to be outstanding.
+ * A shutdown sent after the Minecraft connection had already dropped took the
+ * control channel's whole idle timeout - 30 s of a mute process still holding the
+ * username it logged in with, on a channel already refusing connections.
+ */
+function report (state) {
+  say(`loom body ${body.agentId}: ${state}`)
+  if (state === 'failed') leave(EXIT_FAILED)
+  if (state === 'stopping') leave(0)
+}
+
+/**
+ * Stops once and exits, however this process came to be ending.
+ *
+ * The exit is explicit rather than left to the event loop draining, because a
+ * Mineflayer client leaves timers and a socket of its own behind - a body stopped
+ * before it ever logged in kept this process alive indefinitely with nothing to
+ * show for it. A stopped body must not be able to outlive its own shutdown, so the
+ * process ends once `stop` has closed everything Loom owns. Everything this file
+ * says is written synchronously, so nothing is lost to exiting here.
+ *
+ * The first status wins, and the guard is what makes that true: stopping reports
+ * `stopping`, which comes back here asking to exit 0, and a failed body's own 1
+ * must not be overwritten by the shutdown it just began. `stop` hands back the same
+ * promise either way, so nothing is closed twice.
+ */
+function leave (status) {
+  if (leaving) return
+  leaving = true
+  if (body === undefined) {
+    process.exit(status)
+    return
+  }
+  let stopped
+  try {
+    stopped = body.stop()
+  } catch {
+    process.exit(status)
+    return
+  }
+  Promise.resolve(stopped).then(
+    () => process.exit(status),
+    () => process.exit(status)
+  )
+}
+
+function failUnexpectedly () {
+  if (leaving) return
+  say(`the loom body failed: ${UNAVAILABLE}`)
+  leave(EXIT_FAILED)
+}
+
+process.on('uncaughtException', failUnexpectedly)
+process.on('unhandledRejection', failUnexpectedly)
+
+const { ConfigurationRefusal, createBody } = require('../src/body')
+
 function main () {
   const env = process.env
-  let body
   try {
     body = createBody({
       agentId: env.LOOM_BODY_AGENT_ID,
@@ -116,64 +178,32 @@ function main () {
   } catch (failure) {
     if (failure instanceof ConfigurationRefusal) {
       say(failure.message)
-      process.exitCode = EXIT_UNCONFIGURED
+      leave(EXIT_UNCONFIGURED)
     } else {
       say(`the loom body could not start: ${UNAVAILABLE}`)
-      process.exitCode = EXIT_FAILED
+      leave(EXIT_FAILED)
     }
     return
-  }
-
-  /** Whether an exit is under way, so the status that began it is the one used. */
-  let leaving = false
-
-  /**
-   * One bounded line per transition, and the one place a state is printed.
-   *
-   * Both terminal states end the process, and `stopping` is the one that matters most
-   * for how long that takes: it is the state a control-channel shutdown reaches, and
-   * left to the event loop it waited on whatever handle happened to be outstanding.
-   * A shutdown sent after the Minecraft connection had already dropped took the
-   * control channel's whole idle timeout - 30 s of a mute process still holding the
-   * username it logged in with, on a channel already refusing connections.
-   */
-  function report (state) {
-    say(`loom body ${body.agentId}: ${state}`)
-    if (state === 'failed') leave(EXIT_FAILED)
-    if (state === 'stopping') leave(0)
-  }
-
-  /**
-   * Stops once and exits, however this process came to be ending.
-   *
-   * The exit is explicit rather than left to the event loop draining, because a
-   * Mineflayer client leaves timers and a socket of its own behind - a body stopped
-   * before it ever logged in kept this process alive indefinitely with nothing to
-   * show for it. A stopped body must not be able to outlive its own shutdown, so the
-   * process ends once `stop` has closed everything Loom owns. Everything this file
-   * says is written synchronously, so nothing is lost to exiting here.
-   *
-   * The first status wins, and the guard is what makes that true: stopping reports
-   * `stopping`, which comes back here asking to exit 0, and a failed body's own 1
-   * must not be overwritten by the shutdown it just began. `stop` hands back the same
-   * promise either way, so nothing is closed twice.
-   */
-  function leave (status) {
-    if (leaving) return
-    leaving = true
-    body.stop().then(() => process.exit(status))
   }
 
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => leave(0))
   }
 
-  body.start().catch((failure) => {
-    // A control channel that will not bind is a configuration this process cannot
-    // run. The code is bounded; the message would be the address it tried.
-    say(`the loom body could not open its control channel: ${controlChannelFailureCode(failure)}`)
-    leave(EXIT_UNCONFIGURED)
-  })
+  body.startControl().then(
+    () => {
+      try {
+        body.startClient()
+      } catch {
+        say(`the loom body could not start its Minecraft client: ${UNAVAILABLE}`)
+        leave(EXIT_FAILED)
+      }
+    },
+    (failure) => {
+      say(`the loom body could not open its control channel: ${controlChannelFailureCode(failure)}`)
+      leave(EXIT_UNCONFIGURED)
+    }
+  )
 }
 
 main()

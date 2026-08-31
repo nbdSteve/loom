@@ -86,13 +86,13 @@ private val USERNAME_PATTERN = Regex("^[A-Za-z0-9_]{3,16}$")
 /**
  * Refuses a frame written in a generation this runtime does not speak.
  *
- * The check is stated once and called from every variant's `init` rather than being
- * left to the schema, for the same reason the length bounds below are: the frame
- * arrives off a socket, where no schema runs.
+ * The check is stated once, applied before variant dispatch, and repeated from every
+ * variant's `init` rather than being left to the schema, for the same reason the
+ * length bounds below are: the frame arrives off a socket, where no schema runs.
  */
-private fun requireProtocolGeneration(protocol: Int) {
+internal fun requireProtocolGeneration(protocol: Int?) {
     require(protocol == BODY_CONTROL_PROTOCOL_VERSION) {
-        "protocol must be $BODY_CONTROL_PROTOCOL_VERSION, got $protocol"
+        "protocol must be $BODY_CONTROL_PROTOCOL_VERSION"
     }
 }
 

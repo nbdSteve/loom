@@ -202,8 +202,7 @@ function botOptionsFor ({ username, minecraft }) {
 function createBody (options) {
   const configuration = checkedConfiguration(options)
   const { agentId, username, control } = configuration
-  // `??` short-circuits, so Mineflayer is required only by a body that will use it.
-  const createBot = options.createBot ?? require('mineflayer').createBot
+  const createBot = options.createBot
   const now = options.now ?? (() => performance.now())
   const onState = options.onState ?? (() => {})
   // Injected for the same reason the clock is: a bound is only proven by being reached.
@@ -282,8 +281,8 @@ function createBody (options) {
     created.on('error', () => transition('failed'))
   }
 
-  /** Binds the control channel, then opens the Minecraft connection. */
-  async function start () {
+  /** Binds the control channel. */
+  async function startControl () {
     await new Promise((resolve, reject) => {
       rejectStart = reject
       // Bound to a literal loopback address, checked above: this channel is the
@@ -298,9 +297,21 @@ function createBody (options) {
         reject(failure)
       }
     })
-    bot = createBot(botOptionsFor(configuration))
-    follow(bot)
     return { control: server.address() }
+  }
+
+  /** Opens the Minecraft connection after the control channel is bound. */
+  function startClient () {
+    const launch = createBot ?? require('mineflayer').createBot
+    bot = launch(botOptionsFor(configuration))
+    follow(bot)
+  }
+
+  /** Starts both process channels in their required order. */
+  async function start () {
+    const started = await startControl()
+    startClient()
+    return started
   }
 
   /**
@@ -521,7 +532,7 @@ function createBody (options) {
     return true
   }
 
-  return { start, stop, snapshot, state: () => state, agentId, username }
+  return { start, startControl, startClient, stop, snapshot, state: () => state, agentId, username }
 }
 
 module.exports = {

@@ -214,6 +214,30 @@ class BodyControlConformanceTest {
         }
     }
 
+    @Test
+    fun anotherGenerationIsRefusedBeforeAnyGenerationSpecificInterpretation() {
+        val frames =
+            listOf(
+                """{"op":"future","protocol":2,"requestId":"r","agentId":"a"}""",
+                """{"op":"future","protocol":2,"requestId":"r","agentId":"a","payload":null}""",
+            )
+        val decoders: Map<String, (String) -> Any> =
+            mapOf(
+                "request" to ::decodeBodyRequest,
+                "response" to ::decodeBodyResponse,
+                "error" to ::decodeBodyError,
+            )
+        for ((name, decode) in decoders) {
+            for (frame in frames) {
+                val refusal =
+                    assertThrows<IllegalArgumentException>("$name interpreted a generation 2 frame") {
+                        decode(frame)
+                    }
+                assertEquals("protocol must be 1", refusal.message)
+            }
+        }
+    }
+
     /**
      * An id's bound is counted in code points, as the schema and the Node codec count it.
      *

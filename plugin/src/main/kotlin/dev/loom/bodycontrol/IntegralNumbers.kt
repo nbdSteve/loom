@@ -169,6 +169,9 @@ internal fun integralLongOrNull(literal: String): Long? =
 internal fun integralIntOrNull(literal: String): Int? =
     integralOrNull(literal)?.let { runCatching { it.intValueExact() }.getOrNull() }
 
+internal fun integralIntOrNull(primitive: JsonPrimitive?): Int? =
+    primitive?.takeIf { !it.isString }?.content?.let { integralIntOrNull(it) }
+
 /** Reads a `Long` the way the schema reads an integer. Writes it as bare digits. */
 internal object IntegralLong : KSerializer<Long> {
     override val descriptor: SerialDescriptor =

@@ -25,6 +25,8 @@ const ENTRY = path.join(__dirname, '..', 'bin', 'loom-body.js')
 const FAULTS = path.join(__dirname, 'fixtures', 'faults.js')
 
 const AGENT = 'loom.test.body'
+const CLIENT_CALLBACK_MARKER = 'CLIENT_CALLBACK_MARKER'
+const CLIENT_CALLBACK_PATH = '/private/loom/client-callback.js'
 
 /**
  * How long a shutdown is allowed to take to become an exited process.
@@ -90,12 +92,16 @@ function run (env, nodeArguments = []) {
     env: { ...process.env, ...env },
     stdio: ['ignore', 'pipe', 'pipe']
   })
+  let stdout = ''
   let said = ''
+  child.stdout.setEncoding('utf8')
   child.stderr.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => { stdout += chunk })
   child.stderr.on('data', (chunk) => { said += chunk })
   return {
     child,
     said: () => said,
+    output: () => stdout + said,
     ended: once(child, 'exit')
   }
 }
@@ -176,7 +182,26 @@ test('an unexpected startup failure reports only a closed code', async () => {
   }, ['--require', FAULTS])
   const [status] = await started.ended
   assert.equal(status, 1)
-  assert.equal(started.said(), 'the loom body could not start: unavailable\n')
+  assert.equal(
+    started.said(),
+    `the loom body could not start its Minecraft client: unavailable\nloom body ${AGENT}: stopping\n`
+  )
+})
+
+test('an unsupported Minecraft version takes the failed client-start route', async () => {
+  const started = run({
+    LOOM_BODY_AGENT_ID: AGENT,
+    LOOM_BODY_USERNAME: 'loom_test',
+    LOOM_BODY_MC_VERSION: 'unsupported-version',
+    LOOM_BODY_CONTROL_PORT: String(await freePort())
+  })
+  const [status] = await started.ended
+  assert.equal(status, 1)
+  assert.equal(
+    started.said(),
+    `the loom body could not start its Minecraft client: unavailable\nloom body ${AGENT}: stopping\n`
+  )
+  assert.equal(started.said().includes('could not open its control channel'), false)
 })
 
 test('an unknown control startup code is replaced by the closed fallback', async () => {
@@ -235,6 +260,39 @@ test('a post-bind control error takes the bounded terminal route', async () => {
     await server.close()
   }
 })
+
+for (const fault of ['client-callback', 'client-rejection']) {
+  test(`a ${fault} failure cannot reach Node's default exception output`, async () => {
+    const server = await silentServer()
+    const started = run({
+      LOOM_BODY_AGENT_ID: AGENT,
+      LOOM_BODY_USERNAME: 'loom_test',
+      LOOM_BODY_MC_HOST: '127.0.0.1',
+      LOOM_BODY_MC_PORT: String(server.port),
+      LOOM_BODY_MC_VERSION: '1.21.1',
+      LOOM_BODY_CONTROL_PORT: String(await freePort()),
+      LOOM_BODY_TEST_FAULT: fault
+    }, ['--require', FAULTS])
+    try {
+      const [status] = await started.ended
+      const output = started.output()
+      assert.equal(status, 1)
+      assert.equal(
+        output.split('\n').filter((line) => line === 'the loom body failed: unavailable').length,
+        1
+      )
+      assert.deepEqual(
+        output.split('\n').filter((line) => line.startsWith(`loom body ${AGENT}:`)),
+        [`loom body ${AGENT}: stopping`]
+      )
+      assert.equal(output.includes(CLIENT_CALLBACK_MARKER), false)
+      assert.equal(output.includes(CLIENT_CALLBACK_PATH), false)
+    } finally {
+      started.child.kill('SIGKILL')
+      await server.close()
+    }
+  })
+}
 
 test('a shutdown after the client has already ended exits promptly', async () => {
   // The path a real run found: the Minecraft connection drops first, and only then is

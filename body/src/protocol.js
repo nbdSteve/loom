@@ -615,12 +615,12 @@ function memberName (literal) {
  * every side rather than only validating.
  */
 function encodeRequest (frame) {
-  return encodeChecked(frame, decodeRequest)
+  return encodeChecked(frame, decodeRequest, (verdict) => verdict.request)
 }
 
 /** The canonical line for a response or a refusal, on the same terms. */
 function encodeResponse (frame) {
-  return encodeChecked(frame, decodeResponse)
+  return encodeChecked(frame, decodeResponse, (verdict) => canonicalResponse(verdict.response))
 }
 
 /**
@@ -632,11 +632,35 @@ function encodeResponse (frame) {
  * a controller was sent a frame it could not read, carrying in its unchecked ids
  * exactly the paths and credentials the id bounds exist to keep out.
  */
-function encodeChecked (frame, decode) {
+function encodeChecked (frame, decode, canonical) {
   const line = lineFor(frame)
   const verdict = decode(line)
   if (!verdict.ok) throw new Error(`${UNSENDABLE}: ${verdict.code}`)
-  return line
+  return lineFor(canonical(verdict))
+}
+
+function canonicalResponse (frame) {
+  if (frame.op === undefined) {
+    const canonical = { protocol: frame.protocol }
+    if (frame.requestId !== undefined) canonical.requestId = frame.requestId
+    canonical.agentId = frame.agentId
+    canonical.error = frame.error
+    return canonical
+  }
+  const canonical = {
+    op: frame.op,
+    protocol: frame.protocol,
+    requestId: frame.requestId,
+    agentId: frame.agentId,
+    state: frame.state
+  }
+  if (frame.op === 'handshake') canonical.username = frame.username
+  if (frame.op === 'status') {
+    canonical.uptimeMs = frame.uptimeMs
+    canonical.stateMs = frame.stateMs
+    canonical.requestsHandled = frame.requestsHandled
+  }
+  return canonical
 }
 
 /** `frame` as JSON text, or a bounded throw if it is not JSON at all. */

@@ -323,6 +323,39 @@ test('there is no encoder that writes a frame unchecked', () => {
   assert.equal(decodeRequest(line).ok, true)
 })
 
+test('encoders emit canonical bytes regardless of caller key order', () => {
+  assert.equal(
+    encodeRequest({ agentId: AGENT, requestId: 'req-1', protocol: 1, op: 'status' }),
+    `{"op":"status","protocol":1,"requestId":"req-1","agentId":"${AGENT}"}`
+  )
+
+  const responses = [
+    [
+      { username: 'loom_alpha', state: 'loggedIn', agentId: AGENT, requestId: 'req-1', protocol: 1, op: 'handshake' },
+      `{"op":"handshake","protocol":1,"requestId":"req-1","agentId":"${AGENT}","state":"loggedIn","username":"loom_alpha"}`
+    ],
+    [
+      { requestsHandled: 2, stateMs: 5, uptimeMs: 10, state: 'ready', agentId: AGENT, requestId: 'req-2', protocol: 1, op: 'status' },
+      `{"op":"status","protocol":1,"requestId":"req-2","agentId":"${AGENT}","state":"ready","uptimeMs":10,"stateMs":5,"requestsHandled":2}`
+    ],
+    [
+      { state: 'stopping', agentId: AGENT, requestId: 'req-3', protocol: 1, op: 'shutdown' },
+      `{"op":"shutdown","protocol":1,"requestId":"req-3","agentId":"${AGENT}","state":"stopping"}`
+    ],
+    [
+      { error: 'timeout', agentId: AGENT, requestId: 'req-4', protocol: 1 },
+      `{"protocol":1,"requestId":"req-4","agentId":"${AGENT}","error":"timeout"}`
+    ],
+    [
+      { error: 'malformedFrame', agentId: AGENT, protocol: 1 },
+      `{"protocol":1,"agentId":"${AGENT}","error":"malformedFrame"}`
+    ]
+  ]
+  for (const [frame, canonical] of responses) {
+    assert.equal(encodeResponse(frame), canonical)
+  }
+})
+
 test('a member named twice is refused on the bytes, before anything is parsed', () => {
   // JSON.parse keeps the last value and reports nothing, so after the parse there
   // is nothing left to notice - and the two runtimes do not even lose it the same

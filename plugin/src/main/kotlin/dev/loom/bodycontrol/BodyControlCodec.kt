@@ -18,10 +18,13 @@
  *    `"requestId":null` to an *absent* field during binding decode. A refusal naming
  *    no request and one naming null would therefore construct the same value, even
  *    though the schema refuses the second because no property here is nullable.
+ *  - **The protocol generation.** Polymorphic dispatch reads `op`, and the null walk
+ *    reads every generation-specific field, so the parsed top-level `protocol` is
+ *    validated before either one can interpret a later generation.
  *
  * So nothing in Loom may call `decodeFromString` on a body-control type directly. The
  * three functions below are the way in, and they check the bytes before the parse and
- * the tree before the decode; the three beside them are the way out.
+ * the envelope and tree before the decode; the three beside them are the way out.
  *
  * The Json configuration is stated here rather than taken from `dev.loom.contract`'s
  * canonical `LoomJson`, whose three settings it copies exactly. That is not
@@ -37,6 +40,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * The canonical Json configuration for the body-control wire.
@@ -82,17 +86,21 @@ fun encodeBodyResponse(frame: BodyResponse): String = BodyControlJson.encodeToSt
 fun encodeBodyError(frame: BodyError): String = BodyControlJson.encodeToString(BodyError.serializer(), frame)
 
 /**
- * The frame's parse tree, once the raw duplicate and pre-binding null checks are complete.
+ * The frame's parse tree, once the raw duplicate and pre-binding checks are complete.
  *
  * Order is load-bearing: the duplicate scan reads the bytes, so it has to run before
- * anything parses them, and the null walk reads the tree, so it has to run before
- * anything decodes it. Neither refusal repeats a byte of the frame - a member name and
- * a field value are both peer data, and a refusal that quoted either would be the one
- * place this protocol's stated error-output guarantee could be lost.
+ * anything parses them; the protocol check reads only the parsed envelope, so it runs
+ * before subtype dispatch or the null walk; and the null walk reads the tree, so it has
+ * to run before anything decodes it. No refusal repeats a byte of the frame - a member
+ * name and a field value are both peer data, and a refusal that quoted either would be
+ * the one place this protocol's stated error-output guarantee could be lost.
  */
 private fun checkedFrame(line: String): JsonElement {
     require(!namesAMemberTwice(line)) { NAMED_TWICE }
     val frame = BodyControlJson.parseToJsonElement(line)
+    if (frame is JsonObject) {
+        requireProtocolGeneration(integralIntOrNull(frame["protocol"] as? JsonPrimitive))
+    }
     require(!carriesANull(frame)) { EXPLICIT_NULL }
     return frame
 }
