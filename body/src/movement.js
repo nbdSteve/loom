@@ -1,0 +1,518 @@
+'use strict'
+
+/**
+ * One walk, or one flight, asked for explicitly and answered once.
+ *
+ * Nothing here decides *whether* to walk, *where* to walk or *when* to stop. There is no
+ * follow behaviour, no wander, no auto-retreat and no movement loop: a body moves because
+ * a controller sent a `moveTo` naming a destination or a `flee` naming one creature of one
+ * sense answer, and a body with no such request stands perfectly still. That is the same
+ * rule `eating.js` obeys, and it is why the only state this module keeps is *which one
+ * request owns the path right now*.
+ *
+ * **The route is `mineflayer-pathfinder`'s and the physics is Prismarine's.** Nothing here
+ * searches, steps, jumps, falls or sends a movement packet. A player's movement in
+ * Minecraft is client-simulated - there is no "server, please walk me there" packet - so a
+ * body that can be asked to walk has to simulate and report its own position, which is the
+ * client's role rather than a decision of Loom's. What this file adds is a *request scope*
+ * around a library that has none: bounds, one owner, one answer, deterministic
+ * cancellation, and four measurements.
+ *
+ * **Every movement-policy field is set explicitly, because the library's defaults are
+ * permissive.** `new Movements(bot)` arrives willing to dig, pillar, scaffold, parkour,
+ * sprint, push through entities and drop four blocks. Loom wants a body that walks and
+ * does nothing else, so [movementPolicyFor] states all thirty-three of them rather than
+ * overriding the handful that look dangerous today - a field the pinned library adds later
+ * would otherwise arrive at its own default with nothing to notice it. `movement.test.js`
+ * pins the coverage against the real library instead of against this list.
+ *
+ * **Water is impassable for routing, and that is what "no swimming" means here.** The
+ * ability is not a flag: `Movements` has no swim setting, and a route through water is
+ * refused by making water a block to avoid. `getBlock` marks water `safe` by default
+ * because its bounding box is empty, `safeToBreak` short-circuits on `canDig` being false,
+ * and `getMoveForward` then abandons any move whose cost passed a hundred - so a water
+ * block in `blocksToAvoid` is a wall to the search. The body still floats if it falls in,
+ * because that is Prismarine physics doing what vanilla does and not a policy of Loom's.
+ *
+ * **Sprinting is the one ability a request decides, and it is off unless the request says
+ * so.** Sprinting spends food, so a body allowed to sprint whenever it could would be
+ * quietly deciding to be hungrier - which is a survival judgement and the controller's.
+ * That is why the policy is built per request rather than once at startup.
+ *
+ * **One accepted request owns the path, and a second is refused rather than served.**
+ * `bot.pathfinder` has exactly one goal, so a second `setGoal` would silently displace a
+ * route whose answer the first controller is still waiting for. [createMovement] holds the
+ * owner instead: a `moveTo` or a `flee` arriving while either is running answers
+ * `undefined`, which `body.js` refuses as `notReady`, and the running request is untouched.
+ *
+ * **Cancellation is `setGoal(null)` and never `bot.pathfinder.stop()`.** `stop()` only sets
+ * a flag the library acts on at some later tick, while `setGoal(null)` runs the library's
+ * own `resetPath` synchronously: the path is emptied, the A* context is dropped, the three
+ * item locks are released, the collision index is cleared and `bot.clearControlStates()` is
+ * called - after which `monitorMovement` reaches its own `path.length === 0` branch with no
+ * goal and does nothing at all. Loom's four listeners are removed first, so the teardown's
+ * own events are never observed. The body then decelerates under physics rather than
+ * stopping dead, which is vanilla behaviour and not a live movement control.
+ *
+ * **`undefined` out of [createMovement]'s three functions always means *ask again*.** It has
+ * three causes and they share that meaning honestly: a movement already owns the path; the
+ * library has not injected the pathfinder yet; or the body cannot state a bounded position,
+ * which is a body that has died or disconnected. None of the four readings a report carries
+ * may be invented, so a body that cannot measure where it is refuses the answer rather than
+ * defaulting one - the rule `sensing.js` states and `eating.js` inherits.
+ */
+
+const { performance } = require('node:perf_hooks')
+const { pathfinder, Movements, goals } = require('mineflayer-pathfinder')
+const { positionOf } = require('./sensing')
+
+/**
+ * How far from the body a `moveTo` destination may be, in blocks.
+ *
+ * Equal to the wire's own `MAX_RETREAT_DISTANCE`, because a flight is a walk with the goal
+ * inverted and running away may not buy a body a wider reach than walking does. The wire
+ * can state that bound for a flee, since a flee names its distance as a field; a `moveTo`
+ * names absolute coordinates, so the reach is measured against the body's live position
+ * and can only be enforced here. `movement.test.js` pins the two numbers equal.
+ */
+const MOVE_REACH_BLOCKS = 32
+
+/**
+ * How much further than the reach a body may actually walk before the request is ended.
+ *
+ * Ground covered is not ground gained: a route round a wall is longer than the line, and a
+ * body oscillating between two nodes covers a great deal while going nowhere. Four times
+ * the reach is generous for any detour a bounded search can produce and short enough that a
+ * loop is caught in seconds rather than at the deadline - which matters because
+ * `overTravelled` and `timedOut` are separate outcomes on purpose, and a loop reported as a
+ * timeout would read as a slow search.
+ */
+const TRAVEL_ALLOWANCE = 4
+
+/** Furthest a body may actually walk on one request, in blocks. */
+const MAX_TRAVEL_BLOCKS = MOVE_REACH_BLOCKS * TRAVEL_ALLOWANCE
+
+/**
+ * How many times a route may be abandoned as stuck before the request is ended.
+ *
+ * The library's own futility rule is what produces these: it abandons a route whose next
+ * node has not been reached in 3.5 s and then re-searches on the following tick, so a body
+ * wedged against something loops search-walk-stuck indefinitely. Counting them is therefore
+ * the bound, and two retries is the smallest number that still lets a genuinely transient
+ * obstruction - a mob in a doorway, a block placed under the body - be walked around.
+ *
+ * The arithmetic is worth stating honestly: three stall windows are about 10.5 s of standing
+ * still, and three searches at [SEARCH_BUDGET_MS] could add another 12, which is past the
+ * widest deadline the wire allows. So `stalled` is *reachable* rather than guaranteed - a
+ * request whose stalls outlast its own deadline is answered `timedOut` instead, and both
+ * are true statements about what happened.
+ */
+const MAX_STALL_RETRIES = 2
+
+/**
+ * How long the library may spend searching for one route, in milliseconds.
+ *
+ * This is the whole search, across as many ticks as it takes, and reaching it is the
+ * library answering `timeout` with the best partial route it found. It is a body-side
+ * ceiling rather than a field of the request for the reason the contract gives: a search is
+ * a cost to *this process*, and a controller able to raise it could stall the process from
+ * outside. Comfortably inside the tightest deadline the wire allows, so a request always
+ * has time left to walk something.
+ */
+const SEARCH_BUDGET_MS = 4000
+
+/**
+ * How long the library may spend searching within one physics tick, in milliseconds.
+ *
+ * A tick is 50 ms, and the search runs on the tick. Twenty leaves the majority of every
+ * tick to the physics the body's own position depends on, at the cost of spreading a hard
+ * search over more ticks - which [SEARCH_BUDGET_MS] is what bounds. The library's own
+ * default of 40 is most of a tick.
+ */
+const SEARCH_SLICE_MS = 20
+
+/**
+ * How far from the start the search may expand, in blocks.
+ *
+ * Twice the reach, so an ordinary detour round an obstacle is affordable while a search
+ * cannot wander the world. The library's own default is -1, which is no limit at all.
+ *
+ * **It is a weak bound for a flight and must not be read as a hard one.** The library
+ * derives its ceiling as the start node's heuristic plus this number and then only applies
+ * it while that ceiling is positive - and a flee's goal is inverted, so its start heuristic
+ * is negative and the ceiling can come out at or below zero, which disables the radius
+ * entirely. [SEARCH_BUDGET_MS] and [SEARCH_SLICE_MS] are the bounds that hold unconditionally.
+ */
+const SEARCH_RADIUS_BLOCKS = 64
+
+/**
+ * How far a route may drop in one move, in blocks.
+ *
+ * Below vanilla's own fall-damage threshold, so a body never hurts itself walking a route
+ * Loom asked for. The library's default of four is exactly the height that starts to hurt.
+ */
+const MAX_DROP_BLOCKS = 3
+
+/** Straight-line distance between two positions, in blocks. */
+function blocksApart (one, other) {
+  const dx = one[0] - other[0]
+  const dy = one[1] - other[1]
+  const dz = one[2] - other[2]
+  return Math.sqrt((dx * dx) + (dy * dy) + (dz * dz))
+}
+
+/**
+ * Every movement-policy field a route is searched under, stated explicitly.
+ *
+ * Three kinds of field are in here and the difference is worth reading before changing one.
+ *
+ * The *abilities* are turned off, and off is stronger than it looks: `canDig` false
+ * short-circuits `safeToBreak`, so nothing is ever broken and the four dig-related fields
+ * below it are never read at all; `allowEntityDetection` false makes the entity count
+ * return zero without sweeping anything, so a body neither avoids nor pushes through
+ * creatures; and an empty `scafoldingBlocks` is strictly stronger than `allow1by1towers`
+ * false, because the tower branch is gated on carrying scaffolding in the first place.
+ *
+ * The *costs and bounds* are stated even where an ability that reads them is off, because a
+ * number left at a default is a number nobody chose. `maxDropDown` and
+ * `infiniteLiquidDropdownDistance` are the two that are read whatever else is disabled.
+ *
+ * The *registry vocabularies* are assigned back from the instance the library built, and
+ * that is deliberate rather than lazy. Emptying them would be either inert or wrong:
+ * `blocksCantBreak` is a *restriction* on digging, so emptying it widens an ability rather
+ * than narrowing one; `emptyBlocks` seeds the start-node offset and `climbables`,
+ * `carpets`, `blocksToAvoid`, `fences`, `replaceables`, `liquids`, `gravityBlocks` and
+ * `openable` are read for every node the search touches, so emptying them changes what the
+ * ground *is*; and `interactableBlocks`, `entitiesToAvoid` and `passableEntities` are read
+ * nowhere under this policy at all - the first is a constructor input already consumed, the
+ * other two are gated behind entity detection - so emptying them would tighten nothing
+ * while reading as though it had. Assigning them keeps the coverage proof honest: it fails
+ * when the pinned library adds a field, and it never claims a bound this policy does not have.
+ *
+ * `blocksToAvoid` is the one derived field. Water is added to whatever the library put
+ * there, which is what makes a route through water impossible - see the module header for
+ * why that is the mechanism and not a flag. The id is read straight from the registry
+ * because the library's own `inject` already requires it to be there.
+ */
+function movementPolicyFor (movements, { sprint }) {
+  const water = movements.bot.registry.blocksByName.water.id
+  return {
+    // Abilities. Every one of these is a thing a later explicit skill would own.
+    canDig: false,
+    allow1by1towers: false,
+    allowParkour: false,
+    allowFreeMotion: false,
+    allowEntityDetection: false,
+    canOpenDoors: false,
+    scafoldingBlocks: [],
+    exclusionAreasStep: [],
+    exclusionAreasBreak: [],
+    exclusionAreasPlace: [],
+    entityIntersections: {},
+    // The one ability the request itself decides.
+    allowSprinting: sprint,
+    // Costs. Unread while their abilities are off, and stated rather than defaulted.
+    digCost: 1,
+    placeCost: 1,
+    liquidCost: 1,
+    entityCost: 1,
+    dontCreateFlow: true,
+    dontMineUnderFallingBlock: true,
+    // Bounds that are read whatever else is disabled.
+    maxDropDown: MAX_DROP_BLOCKS,
+    infiniteLiquidDropdownDistance: false,
+    // The library's own water, plus water, which is what makes water a wall.
+    blocksToAvoid: new Set(movements.blocksToAvoid).add(water),
+    // Registry vocabularies, kept exactly as the library derived them for this version.
+    blocksCantBreak: movements.blocksCantBreak,
+    liquids: movements.liquids,
+    gravityBlocks: movements.gravityBlocks,
+    climbables: movements.climbables,
+    emptyBlocks: movements.emptyBlocks,
+    replaceables: movements.replaceables,
+    fences: movements.fences,
+    carpets: movements.carpets,
+    openable: movements.openable,
+    interactableBlocks: movements.interactableBlocks,
+    entitiesToAvoid: movements.entitiesToAvoid,
+    passableEntities: movements.passableEntities
+  }
+}
+
+/** Applies [movementPolicyFor] to `movements`, and answers it. */
+function applyMovementPolicy (movements, { sprint }) {
+  return Object.assign(movements, movementPolicyFor(movements, { sprint }))
+}
+
+/**
+ * The six search settings, applied to the library's own plugin surface.
+ *
+ * Applied per request rather than once at startup, for two reasons. The plugin's `inject`
+ * is deferred by Mineflayer to its `inject_allowed` event, so `bot.pathfinder` does not
+ * exist at the moment the plugin is loaded and there is no ordering these settings could
+ * rely on. And a setting applied per request cannot be left behind by something that reset
+ * it: every search a body ever runs is run under exactly these numbers.
+ *
+ * `bestHarvestTool` answering null is the explicit "no tool selection": the library's own
+ * default reaches into the inventory and equips something, which is a decision about the
+ * body's hands that no request asked for. It is unreachable while `canDig` is false and is
+ * stated anyway, for the reason the unread costs are.
+ */
+function applyPathfinderPolicy (finder) {
+  finder.thinkTimeout = SEARCH_BUDGET_MS
+  finder.tickTimeout = SEARCH_SLICE_MS
+  finder.searchRadius = SEARCH_RADIUS_BLOCKS
+  finder.enablePathShortcut = false
+  finder.LOSWhenPlacingBlocks = true
+  finder.bestHarvestTool = () => null
+}
+
+/**
+ * The request-scoped wrapper: `moveTo`, `flee`, `halt`, and the one owner between them.
+ *
+ * `now` is injected for the reason `body.js`'s is - `elapsedMs` is a measurement, and a
+ * measurement is only proven by being driven.
+ */
+function createMovement (bot, { now = () => performance.now() } = {}) {
+  /** The request that owns the path, or undefined when the body is not moving. */
+  let running
+
+  /** Where the body stands, as the three numbers the wire carries, or undefined. */
+  function standing () {
+    const self = bot.entity
+    if (self === null || self === undefined) return undefined
+    return positionOf(self.position)
+  }
+
+  /** How long since `startedAt`, as the whole non-negative count the wire carries. */
+  function elapsedSince (startedAt) {
+    return Math.max(0, Math.round(now() - startedAt))
+  }
+
+  /**
+   * The report for an outcome the body reached without moving at all.
+   *
+   * The four readings are present exactly as they are on any other report, because a
+   * request refused before anything was searched for has walked nowhere - which is a
+   * measurement of zero rather than an absence - and a controller that asked a body to walk
+   * needs to know where the body is whatever the answer was.
+   */
+  function unmoved (outcome) {
+    const from = standing()
+    if (from === undefined) return undefined
+    return { outcome, from, position: from, travelled: 0, elapsedMs: 0 }
+  }
+
+  /**
+   * Runs one route to its end and answers what became of it.
+   *
+   * The setup order is load-bearing rather than tidy. `setMovements` must precede `setGoal`,
+   * because the library's `resetPath` calls `clearCollisionIndex` on the current movements
+   * without checking there are any. Loom's own listeners attach *after* both, and every one
+   * of those three calls is synchronous, so the library's own setup events - a `path_reset`
+   * for the goal being replaced, a `goal_updated` - are never observed as though they were
+   * news about this request.
+   *
+   * Four listeners and no more. `goal_reached` is the arrival. `path_update` carries the
+   * search's own verdict, and both of the ways it can fail are settled at once rather than
+   * waited out: the library answers `noPath` and `timeout` with the best *partial* route it
+   * found and then re-searches nothing, so a body left alone would walk toward the nearest
+   * node it could reach and stand there until the deadline, reported as a timeout for a
+   * route the ground had already refused. `path_reset` is counted only for the library's own
+   * futility reason, since every other reason is either Loom's own teardown or a world
+   * change the library is about to re-plan around, which the deadline bounds. And
+   * `physicsTick` is where the two measurements are taken and the distance bound applied.
+   *
+   * Nothing listens for `path_stop`, `end` or `death`. The first is unreachable, since only
+   * `bot.pathfinder.stop()` and an invalid goal emit it and neither happens here. For the
+   * other two the deadline is the backstop and `timedOut` is not a lie about a body that
+   * stopped existing - and every listener that is not attached is one fewer thing
+   * cancellation has to prove it removed.
+   */
+  function walk ({ goal, sprint, timeoutMs, threat }) {
+    const finder = bot.pathfinder
+    if (finder === null || finder === undefined) return undefined
+    const from = standing()
+    if (from === undefined) return undefined
+    const startedAt = now()
+    const seen = threat === undefined ? undefined : positionOf(threat.position)
+    const separationAt = seen === undefined ? undefined : blocksApart(from, seen)
+    const state = { travelled: 0, last: from, stalls: 0, seen, settled: false }
+    applyPathfinderPolicy(finder)
+    const movements = applyMovementPolicy(new Movements(bot), { sprint })
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => settle('timedOut'), timeoutMs)
+
+      function report (outcome) {
+        const position = standing()
+        if (position === undefined) return undefined
+        const answer = {
+          outcome,
+          from,
+          position,
+          travelled: state.travelled,
+          elapsedMs: elapsedSince(startedAt)
+        }
+        if (state.seen !== undefined) {
+          answer.separation = blocksApart(position, state.seen)
+          answer.separationGained = answer.separation - separationAt
+        }
+        return answer
+      }
+
+      function settle (outcome) {
+        if (state.settled) return
+        state.settled = true
+        bot.off('physicsTick', stepped)
+        bot.off('goal_reached', reached)
+        bot.off('path_update', searched)
+        bot.off('path_reset', abandoned)
+        clearTimeout(timer)
+        finder.setGoal(null)
+        running = undefined
+        resolve(report(outcome))
+      }
+
+      /**
+       * One tick's worth of measurement.
+       *
+       * The distance walked is summed as it is walked, which is what makes it the very
+       * number the bound is applied to rather than a figure derived afterwards. A tick the
+       * body has no statable position on is skipped rather than guessed at, so the next
+       * readable tick accounts for the whole gap.
+       *
+       * The threat's position is re-read here for the same reason: a flight is answered
+       * against where the threat *actually* was, and an entity that despawns mid-flight must
+       * still leave a separation to report rather than turning an arrival into a refusal.
+       */
+      function stepped () {
+        const here = standing()
+        if (here !== undefined) {
+          state.travelled += blocksApart(state.last, here)
+          state.last = here
+        }
+        if (threat !== undefined) {
+          const there = positionOf(threat.position)
+          if (there !== undefined) state.seen = there
+        }
+        if (state.travelled > MAX_TRAVEL_BLOCKS) settle('overTravelled')
+      }
+
+      function reached () {
+        settle('arrived')
+      }
+
+      function searched (results) {
+        if (results.status === 'noPath' || results.status === 'timeout') settle('noRoute')
+      }
+
+      function abandoned (reason) {
+        if (reason !== 'stuck') return
+        state.stalls += 1
+        if (state.stalls > MAX_STALL_RETRIES) settle('stalled')
+      }
+
+      finder.setMovements(movements)
+      finder.setGoal(goal)
+      bot.on('physicsTick', stepped)
+      bot.on('goal_reached', reached)
+      bot.on('path_update', searched)
+      bot.on('path_reset', abandoned)
+      running = { halt: () => settle('cancelled') }
+    })
+  }
+
+  return {
+    /**
+     * Walks to one absolute destination, and answers once the route has ended.
+     *
+     * `outOfRange` is measured against the body's live position and settled before anything
+     * is searched for, so a destination the body was never going to reach costs no search
+     * time. Distance is a straight line and all three axes count, because the bound it is
+     * measured against is a walk and a walk is never shorter than the line.
+     */
+    moveTo ({ destination, tolerance, timeoutMs, sprint }) {
+      if (running !== undefined) return undefined
+      const from = standing()
+      if (from === undefined) return undefined
+      if (blocksApart(from, destination) > MOVE_REACH_BLOCKS) return unmoved('outOfRange')
+      const [x, y, z] = destination
+      return walk({ goal: new goals.GoalNear(x, y, z, tolerance), sprint, timeoutMs })
+    },
+
+    /**
+     * Runs from one creature a named sense answer reported, and answers once the flight has
+     * ended.
+     *
+     * The three handle checks are in the order `eating.js` states and for the same reasons:
+     * the handle first, because an unresolvable one names no creature to look for; then the
+     * place in the answer, because an index past its end is a handle the mind invented
+     * rather than named back; then the creature itself, because a threat can die, despawn or
+     * change dimension while a decision is in flight. All three are answered before anything
+     * is searched for.
+     *
+     * The goal is a fixed snapshot of where the threat stood, deliberately not a goal that
+     * follows it: one request gets one answer here, and a goal that moved would be the body
+     * re-deciding where to go for as long as the request lasted. What the flight is *scored*
+     * against is the live reading instead - see [walk]'s per-tick measurement - so the
+     * snapshot bounds the search and never the report.
+     */
+    flee ({ offered, entity, distance, timeoutMs, sprint }) {
+      if (running !== undefined) return undefined
+      if (offered === undefined) return unmoved('senseForgotten')
+      const named = offered[entity]
+      if (named === undefined) return unmoved('threatUnnamed')
+      const tracked = bot.entities === null || bot.entities === undefined
+        ? undefined
+        : bot.entities[named]
+      const seen = tracked === null || tracked === undefined
+        ? undefined
+        : positionOf(tracked.position)
+      if (seen === undefined) return unmoved('threatGone')
+      const near = new goals.GoalNear(seen[0], seen[1], seen[2], distance)
+      return walk({ goal: new goals.GoalInvert(near), sprint, timeoutMs, threat: tracked })
+    },
+
+    /**
+     * Stops whichever movement is running, and answers whether one was.
+     *
+     * False is not a refusal: a controller that halts twice, or halts after a route has
+     * already ended, is asking what state the body is in. The movement itself is answered on
+     * its own request with `cancelled`, so the controller holding it open sees that request
+     * end rather than having to infer it.
+     */
+    halt () {
+      if (running === undefined) return false
+      running.halt()
+      return true
+    }
+  }
+}
+
+/**
+ * Loads the pathfinder into `bot` and answers the wrapper around it.
+ *
+ * Safe to call the moment the bot exists, before it has connected: Mineflayer defers every
+ * plugin's `inject` to its own `inject_allowed` event, which fires after `bot.registry` is
+ * assigned - which is what the pathfinder's `inject` needs. Everything this module does with
+ * `bot.pathfinder` therefore happens per request, where the plugin is certain to be there.
+ */
+function installMovement (bot, options) {
+  bot.loadPlugin(pathfinder)
+  return createMovement(bot, options)
+}
+
+module.exports = {
+  MAX_DROP_BLOCKS,
+  MAX_STALL_RETRIES,
+  MAX_TRAVEL_BLOCKS,
+  MOVE_REACH_BLOCKS,
+  SEARCH_BUDGET_MS,
+  SEARCH_RADIUS_BLOCKS,
+  SEARCH_SLICE_MS,
+  applyMovementPolicy,
+  blocksApart,
+  createMovement,
+  installMovement,
+  movementPolicyFor
+}

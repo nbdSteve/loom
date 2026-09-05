@@ -23,6 +23,9 @@
  * makes has to be observable, which a socket does not offer. Mineflayer takes such a
  * client itself, through `options.client`, so nothing about the loader or the plugins
  * is stubbed.
+ *
+ * **A suite that builds a real bot must register `afterEach(disconnected)`.** Every one
+ * of them does, and the reason it is not optional is in that function's own comment.
  */
 
 const assert = require('node:assert/strict')
@@ -75,12 +78,19 @@ const QUICK_BAR_START = 36
  * Mineflayer does, and `endDelayMs` is what a real socket close costs. A fake that
  * ended instantly made every shutdown order look correct, because a synchronous
  * client always finishes before a socket that has to be closed over the network.
+ *
+ * `loadPlugin` records rather than injects, and `loaded` is what a test reads it back
+ * from. A third-party plugin is loaded through that method and not through the option
+ * table, so the two halves of the plugin policy are observable in two different places -
+ * `created.plugins` for the library's own, `bot.loaded` for anything above them.
  */
 function fakeBot () {
   const bot = new EventEmitter()
   bot.subscribed = []
+  bot.loaded = []
   bot.ends = 0
   bot.endDelayMs = 0
+  bot.loadPlugin = (plugin) => { bot.loaded.push(plugin) }
   const on = bot.on.bind(bot)
   bot.on = (event, listener) => {
     bot.subscribed.push(event)
@@ -256,12 +266,38 @@ function fakeClient () {
   return client
 }
 
+/** Every bot [realBot] has built and whose client has not ended yet. */
+const openBots = new Set()
+
+/**
+ * Ends every bot a suite has opened, and is what an `afterEach(disconnected)` calls.
+ *
+ * A suite that builds a real bot must give it up, and the reason is a timer rather than
+ * tidiness. Mineflayer's `physics` plugin starts a 50 ms interval on the bot's own
+ * `login` event and clears it only from `end`, so a case that logs a bot in and walks
+ * away leaves that interval behind and the test process never exits. That arrives as the
+ * whole *file* timing out rather than as a failing case, and a timed-out file prints no
+ * assertion diagnostics at all - so one leaked bot hides every real failure beside it.
+ *
+ * Tracked here rather than at each call site so that a case which throws still gives its
+ * bot up, and `end` rather than `quit` for the reason `body.js`'s own `quitBot` gives:
+ * the plugin that defines `quit` is not loaded, and what the plugins clean up on is the
+ * client's `end`.
+ */
+function disconnected () {
+  for (const bot of openBots) bot.end()
+  openBots.clear()
+}
+
 /**
  * A real bot, loaded with this process's own options, with its plugins injected.
  *
  * Mineflayer injects on its own `inject_allowed`, one turn of the event loop after
  * `createBot` returns, so a test that asserted immediately would be asserting about
  * a bot with no plugins - which passes every one of these tests for the wrong reason.
+ *
+ * The bot is registered for teardown here; see [disconnected] for why that is not
+ * optional.
  */
 async function realBot () {
   const client = fakeClient()
@@ -270,6 +306,8 @@ async function realBot () {
     client,
     version: VERSION
   })
+  openBots.add(bot)
+  bot.once('end', () => openBots.delete(bot))
   const events = []
   for (const name of ['login', 'spawn', 'death', 'respawn', 'health', 'game']) {
     bot.on(name, (...given) => events.push({ name, given }))
@@ -470,6 +508,7 @@ module.exports = {
   WATCHED_MS,
   clockReported,
   controller,
+  disconnected,
   embodied,
   emptied,
   eventually,

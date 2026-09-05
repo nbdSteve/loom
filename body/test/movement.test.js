@@ -1,0 +1,552 @@
+'use strict'
+
+/**
+ * The request scope around the route: one owner, four measurements, seven endings.
+ *
+ * The library's own behaviour is `libraries.test.js`'s subject - the pinned versions and the
+ * permissive defaults the policy turns off. This file is about what `movement.js` adds that
+ * `mineflayer-pathfinder` has none of, and almost all of it is driven against the *real*
+ * library walking a *real* bot rather than against a stand-in for either.
+ *
+ * That is affordable because a player's movement is client-simulated: Prismarine physics
+ * steps the body, the library searches the chunk the harness built, and neither needs a
+ * server, a network, an account or a credential. So `arrived`, `noRoute`, `timedOut`,
+ * `cancelled` and `outOfRange` are all real routes over real ground, and the four
+ * measurements are what the physics actually did rather than numbers a fake was told to
+ * report.
+ *
+ * Two outcomes cannot be reached that way, and only those two use a recorder in place of the
+ * plugin. `stalled` needs a body wedged against something for three of the library's own
+ * 3.5 s futility windows, and `overTravelled` needs a body to walk 128 blocks - both of them
+ * minutes of wall clock in a suite that has to run in seconds. The recorder is also where the
+ * *goal* is read, because the plugin keeps its current goal private and there is no reader
+ * for it: what the library was handed is observable only from the side that receives it.
+ *
+ * **No case here asserts source text.** The policy is read off the objects the library was
+ * given, the bounds are reached by driving past them, and cancellation is proven by counting
+ * the process's own live timers and the bot's own live listeners before and after.
+ */
+
+const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
+const { afterEach, test } = require('node:test')
+
+const { goals: libraryGoals } = require('mineflayer-pathfinder')
+const { Vec3 } = require('vec3')
+
+const {
+  MAX_STALL_RETRIES,
+  MAX_TRAVEL_BLOCKS,
+  MOVE_REACH_BLOCKS,
+  SEARCH_BUDGET_MS,
+  SEARCH_RADIUS_BLOCKS,
+  SEARCH_SLICE_MS,
+  blocksApart,
+  createMovement,
+  installMovement
+} = require('../src/movement')
+const { CONTROL_IDLE_MS } = require('../src/body')
+const { MAX_MOVE_DEADLINE_MS, MAX_RETREAT_DISTANCE } = require('../src/protocol')
+const H = require('./harness')
+
+/** Every bot event `movement.js` subscribes to, which cancellation must give all of back. */
+const ROUTE_EVENTS = Object.freeze([
+  'physicsTick', 'goal_reached', 'path_update', 'path_reset'
+])
+
+/** Every movement control the library drives, all of which must be off after a halt. */
+const CONTROLS = Object.freeze([
+  'forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak'
+])
+
+/** Where a placed body stands, and what every distance below is measured from. */
+const STANDING = Object.freeze([8.5, 64, 8.5])
+
+/** A deadline no case here means to reach, but which bounds the suite if a route hangs. */
+const AMPLE_MS = 8000
+
+/** The body process the wire case starts, so a failing assertion still gives it up. */
+let openBody
+
+/**
+ * Gives up the bot and the body process, whether or not the case they belong to passed.
+ *
+ * `H.disconnected` is not optional and its own comment says why: a bot left logged in keeps
+ * a 50 ms physics interval and the test process never exits. A started body is the same
+ * hazard through a different resource - its control server keeps a listening socket - and
+ * stopping it only on the success path is what turns one failed assertion into a hung file
+ * with no diagnostics at all.
+ */
+afterEach(async () => {
+  H.disconnected()
+  const stopping = openBody
+  openBody = undefined
+  await stopping?.stop()
+})
+
+/**
+ * How many timers the process is holding open right now.
+ *
+ * The harness's bots keep a 50 ms physics interval each, which counts here too - so this is
+ * only ever read as a *difference* across one request. That is what makes "cancellation
+ * leaves no timer" a measurement rather than a reading of the source: a deadline still armed
+ * after a halt shows up as one more live timer than there was before the request.
+ */
+function liveTimers () {
+  return process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length
+}
+
+/**
+ * A real bot standing on real ground at [STANDING], with the movement wrapper installed.
+ *
+ * `overrides` goes to [H.ground], so a case shapes the world it needs - a wall to route
+ * round, a rise to step up - and everything outside that one chunk column is unloaded, which
+ * is what makes a destination out there genuinely unreachable rather than air.
+ */
+async function placed (overrides = {}) {
+  const { bot, client } = await H.realBot()
+  const movement = installMovement(bot)
+  H.spawned(client)
+  client.emit('position', H.positionPacket({
+    x: STANDING[0], y: STANDING[1], z: STANDING[2], yaw: 0, pitch: 0, teleportId: 1
+  }))
+  H.ground(bot, overrides)
+  // Long enough for the position to have been applied and the first physics ticks to have run,
+  // so a walk starts from a body that is standing rather than one that is still arriving.
+  await H.settled(200)
+  return { bot, client, movement }
+}
+
+/**
+ * A bot whose pathfinder is a recorder, for the two outcomes a real route cannot reach here.
+ *
+ * Only what `movement.js` reads: the registry a `Movements` is built from, the entity whose
+ * position every measurement is taken from, the entity table a flee resolves through, and the
+ * two setters. `goals` and `movements` are what the library would have been handed.
+ */
+function drivable ({ x = 0, y = 64, z = 0 } = {}) {
+  const bot = new EventEmitter()
+  bot.registry = H.registry
+  bot.entity = { position: new Vec3(x, y, z) }
+  bot.entities = {}
+  bot.pathfinder = {
+    goals: [],
+    movements: undefined,
+    setGoal (goal) { this.goals.push(goal) },
+    setMovements (movements) { this.movements = movements }
+  }
+  return bot
+}
+
+test('a walk over open ground arrives, and says where the body went', async () => {
+  const { movement } = await placed()
+  const report = await H.promptly(movement.moveTo({
+    destination: [12, 64, 12], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }), 'the walk')
+  assert.equal(report.outcome, 'arrived')
+  assert.deepEqual(report.from, STANDING)
+  // The physics put the body where it put it, so the arrival is stated as a tolerance rather
+  // than as three exact numbers: what is being proven is that it walked, not where a step
+  // simulation happens to land inside the block it was sent to.
+  assert.ok(blocksApart(report.position, [12, 64, 12]) < 1, `ended at ${report.position}`)
+  // Distance covered is its own reading and is not derived from the two positions: a route
+  // round something covers more than the line between its ends. Here there is nothing to go
+  // round, so the two agree closely, and both are well above zero.
+  assert.ok(report.travelled > 4, `travelled ${report.travelled}`)
+  assert.ok(report.elapsedMs > 0)
+  // A walk was given no threat, so it reports no separation at all - which is the relation
+  // the two wire encoders depend on.
+  assert.equal('separation' in report, false)
+  assert.equal('separationGained' in report, false)
+})
+
+test('a wall is routed around rather than walked into', async () => {
+  // Two blocks high, because one is a step: a single layer in front of a body standing at the
+  // same level is a rise the physics walks straight over, and a case built that way proves
+  // nothing at all about routing.
+  const walls = []
+  for (let z = 4; z <= 12; z += 1) {
+    walls.push({ x: 11, y: 64, z })
+    walls.push({ x: 11, y: 65, z })
+  }
+  const { movement } = await placed({ walls })
+  const destination = [13, 64, 8]
+  const report = await H.promptly(movement.moveTo({
+    destination, tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }), 'the walk round the wall')
+  assert.equal(report.outcome, 'arrived')
+  assert.ok(blocksApart(report.position, destination) < 1, `ended at ${report.position}`)
+  // The whole case: the body walked substantially further than the straight line, which is
+  // only possible by going round. A body that had walked into the wall and stopped would
+  // report a distance at or under the line and never arrive.
+  const line = blocksApart(STANDING, destination)
+  assert.ok(report.travelled > line * 2, `travelled ${report.travelled} against a line of ${line}`)
+})
+
+test('a one-block rise is stepped up', async () => {
+  const walls = []
+  for (let x = 11; x <= 14; x += 1) {
+    for (let z = 4; z <= 12; z += 1) walls.push({ x, y: 64, z })
+  }
+  const { movement } = await placed({ walls })
+  const report = await H.promptly(movement.moveTo({
+    destination: [13, 65, 8], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }), 'the walk up the rise')
+  assert.equal(report.outcome, 'arrived')
+  // The height is the point: the body is standing a block higher than it started, which the
+  // library's own step move is what achieved. Nothing in Loom jumps.
+  assert.equal(report.position[1], 65)
+  assert.equal(report.from[1], 64)
+})
+
+test('ground the body cannot reach is answered as no route', async () => {
+  const { movement } = await placed()
+  // Inside the reach but outside the one loaded chunk column, so the search genuinely has
+  // nowhere to put its last node rather than being refused by a bound of Loom's.
+  const report = await H.promptly(movement.moveTo({
+    destination: [24, 64, 8], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }), 'the refused walk')
+  assert.equal(report.outcome, 'noRoute')
+  // Settled on the search's own verdict rather than waited out, which is what keeps it
+  // distinct from a timeout: a route the ground refused is answered in well under the
+  // deadline it was given.
+  assert.ok(report.elapsedMs < AMPLE_MS / 2, `took ${report.elapsedMs}ms`)
+})
+
+test('a destination past the reach costs no search at all', async () => {
+  const { bot, movement } = await placed()
+  const handed = []
+  bot.on('goal_updated', (goal) => handed.push(goal))
+  const beyond = [STANDING[0] + MOVE_REACH_BLOCKS + 1, STANDING[1], STANDING[2]]
+  const report = await movement.moveTo({
+    destination: beyond, tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  assert.equal(report.outcome, 'outOfRange')
+  // The whole of the claim: the library was never given a goal, so nothing was searched for.
+  assert.deepEqual(handed, [])
+  // And the report is a complete one rather than a bare refusal - a controller that asked a
+  // body to walk needs to know where the body is whatever the answer was.
+  assert.deepEqual(report.from, STANDING)
+  assert.deepEqual(report.position, STANDING)
+  assert.equal(report.travelled, 0)
+  assert.equal(report.elapsedMs, 0)
+  // The bound is a straight line and all three axes count, so a destination inside the reach
+  // horizontally is still refused if the height puts it past.
+  const high = [STANDING[0] + MOVE_REACH_BLOCKS - 2, STANDING[1] + 12, STANDING[2]]
+  assert.ok(blocksApart(STANDING, high) > MOVE_REACH_BLOCKS)
+  const refused = await movement.moveTo({
+    destination: high, tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  assert.equal(refused.outcome, 'outOfRange')
+})
+
+test('a deadline ends a walk the route has not finished', async () => {
+  const { movement } = await placed()
+  const deadline = 120
+  const report = await H.promptly(movement.moveTo({
+    destination: [12, 64, 12], tolerance: 0, timeoutMs: deadline, sprint: false
+  }), 'the timed-out walk')
+  assert.equal(report.outcome, 'timedOut')
+  // Answered at its own deadline rather than at the search's: the same destination arrives
+  // in over a second when it is given the time, which the first case above measures.
+  assert.ok(report.elapsedMs >= deadline, `answered after ${report.elapsedMs}ms`)
+  assert.ok(report.elapsedMs < deadline * 4, `answered after ${report.elapsedMs}ms`)
+})
+
+test('a flight names one creature and reports the ground it gained', async () => {
+  const { client, movement } = await placed()
+  const threat = { id: 44, what: 'zombie', x: 6, y: 64, z: 6 }
+  H.spotted(client, threat)
+  await H.settled(50)
+  const started = blocksApart(STANDING, [threat.x, threat.y, threat.z])
+  const report = await H.promptly(movement.flee({
+    offered: [threat.id], entity: 0, distance: 6, timeoutMs: AMPLE_MS, sprint: true
+  }), 'the flight')
+  assert.equal(report.outcome, 'arrived')
+  // Displacement: the body is somewhere else, and it walked to get there.
+  assert.notDeepEqual(report.position, report.from)
+  assert.ok(report.travelled > 0, `travelled ${report.travelled}`)
+  // Separation: further from the threat than it started, by the amount it says it gained.
+  assert.ok(report.separation > started, `${report.separation} against ${started}`)
+  assert.ok(report.separationGained > 0)
+  assert.ok(Math.abs((started + report.separationGained) - report.separation) < 1e-9)
+  // And the separation is measured against the threat rather than against the goal, which is
+  // a snapshot: the reading is the live distance from where the creature actually is.
+  const standing = [threat.x, threat.y, threat.z]
+  assert.ok(Math.abs(blocksApart(report.position, standing) - report.separation) < 1e-9)
+})
+
+test('a flight names a creature three ways it can fail to, and walks for none of them', async () => {
+  const { bot, client, movement } = await placed()
+  const handed = []
+  bot.on('goal_updated', (goal) => handed.push(goal))
+  H.spotted(client, { id: 44, what: 'zombie', x: 6, y: 64, z: 6 })
+  await H.settled(50)
+  const asking = { entity: 0, distance: 6, timeoutMs: AMPLE_MS, sprint: false }
+  // No answer of this connection's was named at all, so there is no scene to index into.
+  const forgotten = await movement.flee({ ...asking, offered: undefined })
+  assert.equal(forgotten.outcome, 'senseForgotten')
+  // An index past the end of the answer that *was* named: a handle nobody issued.
+  const unnamed = await movement.flee({ ...asking, offered: [] })
+  assert.equal(unnamed.outcome, 'threatUnnamed')
+  // A creature the answer offered which the world no longer holds - dead, despawned, or in
+  // another dimension, which are one fact from where the body is standing.
+  const gone = await movement.flee({ ...asking, offered: [99] })
+  assert.equal(gone.outcome, 'threatGone')
+  for (const refused of [forgotten, unnamed, gone]) {
+    assert.deepEqual(refused.position, refused.from)
+    assert.equal(refused.travelled, 0)
+    // No separation, because there is no threat to have measured one against - the same
+    // relation a walk keeps, reached from the other side.
+    assert.equal('separation' in refused, false)
+  }
+  assert.deepEqual(handed, [])
+})
+
+test('a second request cannot take the path over from a first', async () => {
+  const { movement } = await placed()
+  const walking = movement.moveTo({
+    destination: [12, 64, 12], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  assert.notEqual(walking, undefined)
+  await H.settled(150)
+  // Neither operation may displace it, and neither may be served as a queued second: the
+  // wrapper answers `undefined`, which the wire refuses as `notReady`.
+  assert.equal(movement.moveTo({
+    destination: [4, 64, 4], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }), undefined)
+  assert.equal(movement.flee({
+    offered: [44], entity: 0, distance: 6, timeoutMs: AMPLE_MS, sprint: false
+  }), undefined)
+  // And the first request is untouched by having been asked over: it arrives where it was
+  // sent, rather than at the destination the second request named.
+  const report = await H.promptly(walking, 'the first walk')
+  assert.equal(report.outcome, 'arrived')
+  assert.ok(blocksApart(report.position, [12, 64, 12]) < 1, `ended at ${report.position}`)
+  // Once it has ended the path is free again, which is what makes halt-then-ask the way to
+  // replace a movement rather than a workaround.
+  const second = movement.moveTo({
+    destination: [4, 64, 4], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  assert.notEqual(second, undefined)
+  assert.equal(movement.halt(), true)
+  await H.promptly(second, 'the second walk')
+})
+
+test('cancellation leaves no listener, no goal, no timer and no control', async () => {
+  const { bot, movement } = await placed()
+  const handed = []
+  bot.on('goal_updated', (goal) => handed.push(goal))
+  // Counted before the request rather than required to be zero afterwards: the library and
+  // Mineflayer's own physics plugin both keep a `physicsTick` listener of their own, and
+  // cancellation owes back what it took rather than everything there is.
+  const listenersBefore = {}
+  for (const event of ROUTE_EVENTS) listenersBefore[event] = bot.listenerCount(event)
+  const timersBefore = liveTimers()
+
+  const walking = movement.moveTo({
+    destination: [12, 64, 12], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  await H.settled(150)
+  // Actually moving, or there would be nothing to prove the teardown against.
+  assert.equal(bot.pathfinder.isMoving(), true)
+  assert.ok(liveTimers() > timersBefore, 'the deadline should be armed')
+
+  assert.equal(movement.halt(), true)
+  const report = await H.promptly(walking, 'the cancelled walk')
+  // A halt is an ending rather than a refusal, and it reports the ground it did cover.
+  assert.equal(report.outcome, 'cancelled')
+  assert.ok(report.travelled > 0, `travelled ${report.travelled}`)
+
+  const listenersAfter = {}
+  for (const event of ROUTE_EVENTS) listenersAfter[event] = bot.listenerCount(event)
+  assert.deepEqual(listenersAfter, listenersBefore)
+  assert.equal(liveTimers(), timersBefore)
+  // The goal was cleared, which the library reports on the way past: the last thing it was
+  // handed is null. There is no reader for its current goal, so this is how it is observable.
+  assert.deepEqual(handed.map((goal) => (goal === null ? null : goal.constructor.name)),
+    ['GoalNear', null])
+  assert.equal(bot.pathfinder.isMoving(), false)
+  for (const control of CONTROLS) {
+    assert.equal(bot.controlState[control], false, control)
+  }
+  // A second halt is a question rather than a refusal, and the answer is that nothing runs.
+  assert.equal(movement.halt(), false)
+})
+
+test('every search a body runs is run under this body own six settings', async () => {
+  const { bot, movement } = await placed()
+  // The plugin's defaults, which are what these would be if nothing applied a policy. Read
+  // first so the assertions below are a change rather than a coincidence.
+  assert.notEqual(bot.pathfinder.thinkTimeout, SEARCH_BUDGET_MS)
+  assert.notEqual(bot.pathfinder.tickTimeout, SEARCH_SLICE_MS)
+  assert.notEqual(bot.pathfinder.searchRadius, SEARCH_RADIUS_BLOCKS)
+
+  await H.promptly(movement.moveTo({
+    destination: [12, 64, 12], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }), 'the walk')
+
+  assert.equal(bot.pathfinder.thinkTimeout, SEARCH_BUDGET_MS)
+  assert.equal(bot.pathfinder.tickTimeout, SEARCH_SLICE_MS)
+  assert.equal(bot.pathfinder.searchRadius, SEARCH_RADIUS_BLOCKS)
+  assert.equal(bot.pathfinder.enablePathShortcut, false)
+  assert.equal(bot.pathfinder.LOSWhenPlacingBlocks, true)
+  // The explicit "no tool selection": the library's own default reaches into the inventory
+  // and equips something, which is a decision about the body's hands no request asked for.
+  assert.equal(bot.pathfinder.bestHarvestTool(null), null)
+})
+
+test('a route abandoned as stuck too often ends the request', async () => {
+  const bot = drivable()
+  const movement = createMovement(bot)
+  const walking = movement.moveTo({
+    destination: [8, 64, 0], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  // The library's own futility reason, and only that one: every other reset is either Loom's
+  // teardown or a world change it is about to re-plan around.
+  for (let attempt = 0; attempt <= MAX_STALL_RETRIES; attempt += 1) {
+    assert.equal(bot.pathfinder.goals.length, 1, `settled after ${attempt} stalls`)
+    bot.emit('path_reset', 'stuck')
+  }
+  const report = await H.promptly(walking, 'the stalled walk')
+  assert.equal(report.outcome, 'stalled')
+  // Retries are what the bound counts, so the number of resets it takes is one more than the
+  // retries allowed - and a reset for any other reason is not one of them.
+  const patient = createMovement(bot)
+  const second = patient.moveTo({
+    destination: [8, 64, 0], tolerance: 0, timeoutMs: 200, sprint: false
+  })
+  for (let attempt = 0; attempt < 20; attempt += 1) bot.emit('path_reset', 'goal_updated')
+  assert.equal((await H.promptly(second, 'the patient walk')).outcome, 'timedOut')
+})
+
+test('a body that walks further than the allowance ends the request', async () => {
+  const bot = drivable()
+  const movement = createMovement(bot)
+  const walking = movement.moveTo({
+    destination: [8, 64, 0], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  // One long step rather than many, because what the bound counts is ground covered and it
+  // does not care how it was covered - which is the point: a body oscillating between two
+  // nodes covers a great deal while going nowhere.
+  bot.entity.position = new Vec3(MAX_TRAVEL_BLOCKS + 1, 64, 0)
+  bot.emit('physicsTick')
+  const report = await H.promptly(walking, 'the over-travelled walk')
+  assert.equal(report.outcome, 'overTravelled')
+  assert.ok(report.travelled > MAX_TRAVEL_BLOCKS, `travelled ${report.travelled}`)
+  // And the allowance is wider than the reach, so no ordinary detour can reach it.
+  assert.ok(MAX_TRAVEL_BLOCKS > MOVE_REACH_BLOCKS)
+})
+
+test('the goal the library is handed is the library own, inverted for a flight', async () => {
+  const bot = drivable()
+  bot.entities = { 44: { position: new Vec3(2, 64, 0) } }
+  const movement = createMovement(bot)
+  const walking = movement.moveTo({
+    destination: [8, 64, 3], tolerance: 2, timeoutMs: 50, sprint: false
+  })
+  const [walk] = bot.pathfinder.goals
+  // A walk is the library's own near goal, carrying the destination and the tolerance the
+  // request named. Nothing here reimplements a goal.
+  assert.ok(walk instanceof libraryGoals.GoalNear)
+  assert.deepEqual([walk.x, walk.y, walk.z], [8, 64, 3])
+  assert.equal(walk.rangeSq, 4)
+  // The policy is built per request, and sprinting is the one field the request decides.
+  assert.equal(bot.pathfinder.movements.allowSprinting, false)
+  await H.promptly(walking, 'the walk')
+
+  const fleeing = movement.flee({
+    offered: [44], entity: 0, distance: 7, timeoutMs: 50, sprint: true
+  })
+  const flight = bot.pathfinder.goals[bot.pathfinder.goals.length - 1]
+  // A flight is that same goal inverted - the library's own way of running away from a place
+  // rather than a second search of Loom's - built around where the threat was seen.
+  assert.ok(flight instanceof libraryGoals.GoalInvert)
+  assert.ok(flight.goal instanceof libraryGoals.GoalNear)
+  assert.deepEqual([flight.goal.x, flight.goal.y, flight.goal.z], [2, 64, 0])
+  assert.equal(flight.goal.rangeSq, 49)
+  assert.equal(bot.pathfinder.movements.allowSprinting, true)
+  await H.promptly(fleeing, 'the flight')
+})
+
+test('the reach a walk is bounded by is the reach a flight is', () => {
+  // A flight names its distance as a field, so the wire can bound it; a walk names absolute
+  // coordinates, so its reach is measured against the body's live position and can only be
+  // bounded here. Two statements of one number, in two files that may not import each other.
+  assert.equal(MOVE_REACH_BLOCKS, MAX_RETREAT_DISTANCE)
+})
+
+test('a movement deadline fits inside the idle window its answer travels through', () => {
+  // A movement is answered on the connection that asked for it and nothing flows on that
+  // connection while the body walks, so a deadline at or past the idle window would let the
+  // socket's own timer close the channel before the answer could be written.
+  assert.ok(MAX_MOVE_DEADLINE_MS < CONTROL_IDLE_MS)
+})
+
+test('the three movement operations answer over a real control connection', async () => {
+  const { body, bot, client, port } = await H.embodied()
+  openBody = body
+  H.spawned(client)
+  // The clock is part of what a sense answer must state, so a body with no reported time
+  // answers `notReady` and there is no scene for a flight to name.
+  H.clockReported(client, { timeOfDay: 6000 })
+  client.emit('position', H.positionPacket({
+    x: STANDING[0], y: STANDING[1], z: STANDING[2], yaw: 0, pitch: 0, teleportId: 1
+  }))
+  H.ground(bot, {})
+  H.spotted(client, { id: 44, what: 'zombie', x: 6, y: 64, z: 6 })
+  await H.settled(200)
+  const peer = await H.handshaken(port)
+
+  // A flight resolves its threat out of this connection's own sense answers, so the ordinal
+  // means something only inside the answer that offered it - and the flight is asked first,
+  // while the body is still standing near the creature and has ground to gain.
+  const sensed = await peer.answer(H.request('sense', 's1', { radius: 20, limit: 4 }))
+  assert.equal(sensed.entities.length, 1)
+  const fled = await H.promptly(peer.answer(H.request('flee', 'f1', {
+    senseId: 's1', entity: 0, distance: 8, timeoutMs: AMPLE_MS, sprint: true
+  })), 'the flight', AMPLE_MS + 4000)
+  assert.equal(fled.op, 'flee')
+  assert.equal(fled.requestId, 'f1')
+  assert.equal(fled.outcome, 'arrived')
+  // Both measurements the wire owes a flight, on the frame rather than only in the wrapper.
+  assert.ok(fled.travelled > 0, `travelled ${fled.travelled}`)
+  assert.ok(fled.separationGained > 0, `gained ${fled.separationGained}`)
+  assert.equal(typeof fled.separation, 'number')
+
+  // A sense id no answer of this connection's ever carried names no scene, which is what
+  // makes the handle request-scoped rather than a name for something the process holds.
+  const stranger = await peer.answer(H.request('flee', 'f2', {
+    senseId: 'someone-else', entity: 0, distance: 8, timeoutMs: AMPLE_MS, sprint: false
+  }))
+  assert.equal(stranger.outcome, 'senseForgotten')
+  // A refusal about a threat carries neither measurement, which is the one relation this
+  // frame's encoder has that the schema cannot state.
+  assert.equal('separation' in stranger, false)
+  assert.equal('separationGained' in stranger, false)
+
+  const walked = await H.promptly(peer.answer(H.request('moveTo', 'm1', {
+    destination: [12, 64, 12], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })), 'the walk', AMPLE_MS + 4000)
+  assert.equal(walked.op, 'moveTo')
+  assert.equal(walked.requestId, 'm1')
+  assert.equal(walked.outcome, 'arrived')
+  assert.equal('separation' in walked, false)
+
+  // A halt gets its own answer and the movement it stopped gets its own, on its own request.
+  peer.send(H.request('moveTo', 'm2', {
+    destination: [2, 64, 2], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }))
+  await H.settled(200)
+  const halted = await peer.answer(H.request('halt', 'hA'))
+  assert.equal(halted.op, 'halt')
+  assert.equal(halted.stopped, true)
+  const cancelled = await H.promptly(peer.read(), 'the cancelled walk')
+  assert.equal(cancelled.op, 'moveTo')
+  assert.equal(cancelled.requestId, 'm2')
+  assert.equal(cancelled.outcome, 'cancelled')
+  // And a halt with nothing to stop is a question rather than a refusal.
+  assert.equal((await peer.answer(H.request('halt', 'hB'))).stopped, false)
+
+  peer.stop()
+})

@@ -16,6 +16,8 @@ const assert = require('node:assert/strict')
 const net = require('node:net')
 const { test } = require('node:test')
 
+const { pathfinder } = require('mineflayer-pathfinder')
+
 const {
   DEBUG_VARIABLES,
   MAX_CONTROL_CONNECTIONS,
@@ -62,20 +64,22 @@ test('a body connects offline, with respawn explicitly off', async () => {
 })
 
 test('only the reporting plugins are loaded and the rest is Loom own', async () => {
-  const { body, created } = await startedBody()
+  const { body, bot, created } = await startedBody()
   try {
-    // Mineflayer loads all of its internal plugins by default, which would put a
-    // physics interval, autonomous position updates, an automatic respawn and every
-    // action plugin inside a process whose purpose is to make no choices.
+    // Mineflayer loads all of its internal plugins by default, which would put an
+    // automatic respawn and every action plugin inside a process whose purpose is to
+    // make no choices.
     assert.equal(created.loadInternalPlugins, false)
     // Every plugin kept turns packets the server sends of its own accord into state a
-    // reader can ask about. What replaces `game` and `physics` is a plugin of Loom's
-    // own, because `game` writes `client_command` back at the server on a `win_game`
-    // packet - the automatic respawn by another route - and `physics` runs a movement
-    // interval. `plugins.test.js` proves that against the real loader rather than
-    // against this option map.
+    // reader can ask about, and `physics` is kept because a player's movement in
+    // Minecraft is client-simulated: the step a walk is made of is that plugin's, and
+    // the packets it writes are a client reporting its own position. What replaces
+    // `game` is a plugin of Loom's own, because that one writes `client_command` back
+    // at the server on a `win_game` packet - the automatic respawn by another route.
+    // `plugins.test.js` proves all of it against the real loader rather than against
+    // this option map.
     assert.deepEqual(Object.keys(created.plugins).sort(), [
-      'blocks', 'entities', 'health', 'inventory', 'loomWorldState',
+      'blocks', 'entities', 'health', 'inventory', 'loomWorldState', 'physics',
       'simple_inventory', 'time'
     ])
     for (const name of INTERNAL_REPORTING_PLUGINS) assert.equal(created.plugins[name], true)
@@ -85,6 +89,11 @@ test('only the reporting plugins are loaded and the rest is Loom own', async () 
       'auth', 'hideErrors', 'host', 'loadInternalPlugins', 'plugins', 'port',
       'respawn', 'username'
     ])
+    // The pathfinder is the one plugin from outside the client library, and it arrives
+    // through `loadPlugin` rather than through the table above - which is the seam that
+    // keeps that table the statement about the library's *own* plugins it is written as.
+    // Exactly one, so a second third-party plugin cannot be added silently.
+    assert.deepEqual(bot.loaded, [pathfinder])
   } finally {
     await body.stop()
   }

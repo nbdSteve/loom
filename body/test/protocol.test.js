@@ -70,16 +70,19 @@ const LEAK_BEARING = [
  * The fields each operation requires beyond the envelope.
  *
  * A request is only well-formed for the operation it names, so the helper below
- * has to know this to build one: `sense` and `eat` carry a payload the other
- * three do not, and a test spoiling one field must start from a frame that was
- * otherwise complete.
+ * has to know this to build one: `sense`, `eat`, `moveTo` and `flee` carry a
+ * payload the other four do not, and a test spoiling one field must start from a
+ * frame that was otherwise complete.
  */
 const PAYLOAD = {
   handshake: {},
   status: {},
   shutdown: {},
   sense: { radius: 24, limit: 16 },
-  eat: { senseId: 'sense-1', slot: 0 }
+  eat: { senseId: 'sense-1', slot: 0 },
+  moveTo: { destination: [12, 71, -40], tolerance: 1, timeoutMs: 8000, sprint: false },
+  flee: { senseId: 'sense-1', entity: 0, distance: 12, timeoutMs: 8000, sprint: true },
+  halt: {}
 }
 
 /** A request with everything the contract requires, so a test can spoil one field. */
@@ -113,7 +116,10 @@ test('every operation this generation has decodes, and nothing else does', () =>
   for (const op of OPERATIONS) {
     assert.equal(decodeRequest(lineOf(request({ op }))).ok, true, op)
   }
-  for (const op of ['perceive', 'moveTo', 'look', 'ping', '', 'HANDSHAKE', 42, null]) {
+  // `move` and `stop` are the near-misses worth stating: this generation spells the
+  // two movement operations `moveTo` and `halt`, and an operation set that grows is
+  // exactly where a controller guessing the shorter name would otherwise be admitted.
+  for (const op of ['perceive', 'move', 'stop', 'look', 'ping', '', 'HANDSHAKE', 42, null]) {
     const decoded = decodeRequest(lineOf(request({ op })))
     assert.deepEqual(decoded, { ok: false, code: 'unknownOperation', requestId: 'req-1' }, String(op))
   }

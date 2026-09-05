@@ -17,10 +17,20 @@
  * file replaces is two Mineflayer plugins, and a replacement is only as good as the
  * library it has to satisfy. Every case below drives it through the real loader and
  * the real registry rather than through a fake of its own.
+ *
+ * **The policy is `physics` loaded and nothing above it, and the cases say both halves.**
+ * A body that can be asked to walk needs that plugin, because a player's movement in
+ * Minecraft is client-simulated; so the packets it sends are a *client reporting its own
+ * position*, which every Minecraft client does, and they are what the two claims below
+ * are drawn between. Before the server has placed the body the plugin has nothing to
+ * report and this process is silent; after it, the plugin reports where the body is and
+ * nothing sets a control, because a control is only ever set from an accepted request.
+ * The deciding half of the library - digging, placing, crafting, chatting, sleeping - is
+ * still absent, and that is what `nothing decides for the body` states.
  */
 
 const assert = require('node:assert/strict')
-const { test } = require('node:test')
+const { afterEach, test } = require('node:test')
 
 const conversions = require('mineflayer/lib/conversions')
 
@@ -29,6 +39,7 @@ const {
   QUICK_BAR_START,
   WATCHED_MS,
   clockReported,
+  disconnected,
   embodied,
   ground,
   handshaken,
@@ -45,6 +56,10 @@ const {
   stocked
 } = require('./harness')
 
+// Every case here builds a real bot, and a real bot that is not given up keeps a timer
+// this process never started. See `harness.js`'s `disconnected`.
+afterEach(disconnected)
+
 /**
  * How far a facing may drift and still be the server's own answer.
  *
@@ -60,11 +75,19 @@ const FACING_TOLERANCE_DEGREES = 1e-6
  * The actions the two reporting plugins define beside the state they are loaded for.
  *
  * `entities` brings `attack`, `mount` and `useOn` with the entity index; `simple_inventory`
- * brings `toss` and `tossStack` with the `equip` a meal is carried out through. Neither
- * plugin can be left behind, so this is the exact surface a five-operation wire has to
- * leave unreached.
+ * brings `toss` and `tossStack` with the `equip` a meal is carried out through; `physics`
+ * brings `elytraFly` with the step simulation a walk is made of. None of the three plugins
+ * can be left behind, so this is the exact surface an eight-operation wire has to leave
+ * unreached.
+ *
+ * `setControlState`, `look` and `lookAt` are deliberately not here. They are the plugin's
+ * moving half and a movement request does reach them, through the pathfinder rather than
+ * from this process directly - which is the difference between an action a request owns
+ * and an action nothing owns at all.
  */
-const UNREACHED_ACTIONS = Object.freeze(['attack', 'mount', 'toss', 'tossStack', 'useOn'])
+const UNREACHED_ACTIONS = Object.freeze([
+  'attack', 'elytraFly', 'mount', 'toss', 'tossStack', 'useOn'
+])
 
 /** Where a body stands for the case below: inside the one chunk column that is loaded. */
 const FEET = Object.freeze({ x: 8.5, y: 64, z: 8.5 })
@@ -129,20 +152,19 @@ test('a death is reported and never answered with a respawn', async () => {
   assert.deepEqual(client.writes, [])
 })
 
-test('nothing runs of its own accord and nothing unasked is written', async () => {
+test('nothing decides for the body', async () => {
   const { bot, client } = await loadedBot()
+  // Logged in, because `bot.entity` and the three vitals are the server's own report and
+  // a bot that has not seen a login has none of them to check the presence of.
   spawned(client)
-  // Spawned and left alone. Mineflayer's `physics` runs a 50 ms interval that writes a
-  // position every tick, which is this process sending autonomous movement, and `kick`
-  // respawns. Neither is loaded, and the replacement in `gamestate.js` starts no timer.
-  await settled(WATCHED_MS)
-  assert.deepEqual(client.writes, [])
+  await settled()
   // The deciding half of the library is absent. `dig`, `placeBlock` and `craft` change
-  // the world; `setControlState`, `lookAt` and `look` move the body; `physics` and
-  // `pathfinder` are the loops that would do either without being asked.
+  // the world; `chat` speaks; `openContainer` and `sleep` take over the body for a
+  // while; `creative` writes an inventory of its own choosing. None of them is reachable
+  // from a wire of eight operations, and none of them is loaded either - which is the
+  // stronger of the two statements, since it holds for an operation added later as well.
   for (const absent of [
-    'dig', 'placeBlock', 'craft', 'setControlState', 'lookAt', 'look', 'chat',
-    'openContainer', 'sleep', 'physics', 'pathfinder', 'elytraFly', 'creative'
+    'dig', 'placeBlock', 'craft', 'chat', 'openContainer', 'sleep', 'creative'
   ]) {
     assert.equal(typeof bot[absent], 'undefined', absent)
   }
@@ -160,6 +182,48 @@ test('nothing runs of its own accord and nothing unasked is written', async () =
   // `world.raycast` is what a line of sight is measured with, and it is synchronous
   // because `bot.world` is the synchronous face of prismarine-world.
   assert.equal(typeof bot.world.raycast, 'function')
+  // The moving half is present and is `physics`'s, which is what `mineflayer-pathfinder`
+  // simulates a step with. What keeps it from being autonomy is the case below.
+  for (const moving of ['setControlState', 'clearControlStates', 'look', 'lookAt']) {
+    assert.equal(typeof bot[moving], 'function', moving)
+  }
+})
+
+test('a body the server has not placed writes nothing at all', async () => {
+  const { client } = await loadedBot()
+  spawned(client)
+  // Spawned and left alone. `physics` runs a 50 ms interval from the login it just saw,
+  // and until the server sends a position of its own that interval simulates nothing and
+  // reports nothing - so a body nobody has placed and nobody has asked to walk is silent
+  // on the wire, which is the honest form of "nothing runs of its own accord". `kick`
+  // would respawn here and is not loaded; `gamestate.js` starts no timer of its own.
+  await settled(WATCHED_MS)
+  assert.deepEqual(client.writes, [])
+})
+
+test('a placed body reports its own position and sets no control', async () => {
+  const { bot, client } = await loadedBot()
+  spawned(client)
+  client.emit('position', positionPacket({ ...FEET, yaw: 0, pitch: 0, teleportId: 1 }))
+  ground(bot, { level: GROUND_LEVEL })
+  await settled(WATCHED_MS)
+  // Position reports and nothing else. A client that simulates its own movement has to
+  // say where it ended up, exactly as a vanilla client does, and this is the whole set of
+  // packets that says it - so an autonomous *action* would show up here as a name that is
+  // not one of these four rather than have to be guessed at.
+  const REPORTS = ['position', 'position_look', 'look', 'flying', 'teleport_confirm']
+  assert.deepEqual(client.writes.filter((write) => !REPORTS.includes(write.name)), [])
+  // And the body did not move: a control is set from an accepted request and from nowhere
+  // else, so with no request in flight every one of them is still off.
+  for (const control of [
+    'forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak'
+  ]) {
+    assert.equal(bot.getControlState(control), false, control)
+  }
+  assert.deepEqual(
+    { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z },
+    { x: FEET.x, y: FEET.y, z: FEET.z }
+  )
 })
 
 test('the actions the reporting plugins bring with them are reached by no operation', async () => {
@@ -231,9 +295,20 @@ test('the server own position is recorded and the teleport confirmed', async () 
   // Without this handler the position never leaves (0,0,0), so every perception this
   // process reported would be taken at the world origin.
   assert.notEqual(bot.entity.position.x, 0)
-  // The confirmation is the protocol's own reply. An unconfirmed teleport leaves the
-  // server ignoring the client, and it is the only thing this handler ever writes.
-  assert.deepEqual(client.writes, [{ name: 'teleport_confirm', parameters: { teleportId: 4 } }])
+  // The confirmation is the protocol's own reply, and an unconfirmed teleport leaves the
+  // server ignoring the client. It is written exactly once, which is the fault
+  // `gamestate.js` would introduce by reading this packet as well: two handlers under one
+  // `teleportUsesOwnPacket` guard confirm one teleport twice.
+  assert.deepEqual(
+    client.writes.filter((write) => write.name === 'teleport_confirm'),
+    [{ name: 'teleport_confirm', parameters: { teleportId: 4 } }]
+  )
+  // Then the client says where the server just put it. That is the acknowledgement a
+  // vanilla client sends and the only other packet this arrival produces.
+  assert.deepEqual(
+    client.writes.map((write) => write.name),
+    ['teleport_confirm', 'position_look']
+  )
 })
 
 test('a relative position update is a step and not a place', async () => {
@@ -256,7 +331,12 @@ test('a relative position update is a step and not a place', async () => {
   // radians; the absolute pitch replaces the one held.
   assert.ok(Math.abs(conversions.toNotchianYaw(bot.entity.yaw) - 100) < FACING_TOLERANCE_DEGREES)
   assert.ok(Math.abs(conversions.toNotchianPitch(bot.entity.pitch) - 5) < FACING_TOLERANCE_DEGREES)
-  assert.deepEqual(client.writes.map((write) => write.name), ['teleport_confirm', 'teleport_confirm'])
+  // One confirmation per teleport, each followed by the client's own account of where it
+  // now is. Both halves are `physics`'s and neither is doubled.
+  assert.deepEqual(
+    client.writes.map((write) => write.name),
+    ['teleport_confirm', 'position_look', 'teleport_confirm', 'position_look']
+  )
 })
 
 test('an older server bitmask spelling of the relative flags reads the same', async () => {
@@ -294,8 +374,12 @@ test('facing follows the server so a meal does not turn the body', async () => {
   // meal, in the one place it is meant only to consume an item.
   bot.activateItem()
   await settled()
-  assert.equal(client.writes.length, 1)
-  const [{ name, parameters }] = client.writes
+  // Filtered rather than counted, because `physics` reports the body's own position on its
+  // own interval and a count would make this case depend on how the two happened to line
+  // up. One use is the claim; how many times the client said where it was standing is not.
+  const used = client.writes.filter((write) => write.name === 'use_item')
+  assert.equal(used.length, 1)
+  const [{ name, parameters }] = used
   assert.equal(name, 'use_item')
   assert.ok(Math.abs(parameters.rotation.x - 137) < FACING_TOLERANCE_DEGREES, `yaw ${parameters.rotation.x}`)
   assert.ok(Math.abs(parameters.rotation.y - 12) < FACING_TOLERANCE_DEGREES, `pitch ${parameters.rotation.y}`)

@@ -22,14 +22,15 @@
  *   A name such as `localhost` is refused rather than resolved: what it means is
  *   whatever the host's resolver last said, so a loopback promise checked against a
  *   name is not a promise at all.
- * - **Only the plugins that *report* are loaded, and what they leave out is Loom's
- *   own.** See `INTERNAL_REPORTING_PLUGINS` and `body/src/gamestate.js`: Mineflayer's
- *   default is to load all of them, which puts a physics interval, autonomous position
- *   updates, an automatic respawn and a shelf of action plugins inside a process whose
- *   purpose is to make no choices. What is loaded is what turns the server's own
- *   packets into readable state - the world, the entities, the clock, the vitals and
- *   the inventory - and `respawn: false` on top of that keeps the decision to come
- *   back to life out of the one loaded plugin able to make it.
+ * - **Only the plugins a wire operation reads or drives are loaded, and what they
+ *   leave out is Loom's own.** See `INTERNAL_REPORTING_PLUGINS` and
+ *   `body/src/gamestate.js`: Mineflayer's default is to load all of them, which puts an
+ *   automatic respawn and a shelf of action plugins inside a process whose purpose is to
+ *   make no choices. What is loaded is what turns the server's own packets into readable
+ *   state - the world, the entities, the clock, the vitals and the inventory - plus the
+ *   client-side simulation a walk is impossible without, and `respawn: false` on top of
+ *   that keeps the decision to come back to life out of the one loaded plugin able to
+ *   make it.
  * - **The dependency tree's own debug logging is switched off before it is loaded.**
  *   See `silenceDependencyDebug`: `debug` decides whether a logger writes at the
  *   moment it is created, which is `require` time, so an inherited `DEBUG` has to be
@@ -62,11 +63,14 @@ const {
   LIFECYCLE_STATES,
   MAX_FRAME_BYTES,
   eatReport,
+  fleeReport,
+  haltReport,
   handshakeAccepted,
   isControlId,
   isUsername,
   decodeRequest,
   encodeResponse,
+  moveReport,
   refusal,
   senseReport,
   shutdownAccepted,
@@ -74,7 +78,9 @@ const {
 } = require('./protocol')
 
 const { followWorldState } = require('./gamestate')
-const { eatFromSlot, senseMemory } = require('./eating')
+const { eatFromSlot } = require('./eating')
+const { installMovement } = require('./movement')
+const { senseMemory } = require('./senses')
 const { senseReading, vitalsOf } = require('./sensing')
 
 /** Every frame this generation ends with, and the byte a reader splits on. */
@@ -188,8 +194,8 @@ const QUIT_REASON = 'disconnect.quitting'
  * is true, so naming these with the flag off loads exactly these.
  *
  * The line the list is drawn on is **report against act**. Every plugin here turns
- * packets the server sends of its own accord into state a reader can ask about, and
- * none of them decides anything:
+ * packets the server sends of its own accord into state a reader can ask about, or
+ * carries out an operation the wire names, and none of them decides anything:
  *
  *  - `health` is where `spawn` and `death` are, and where `bot.health`, `bot.food` and
  *    `bot.foodSaturation` come from. `respawn: false` is what keeps it from making the
@@ -201,43 +207,56 @@ const QUIT_REASON = 'disconnect.quitting'
  *  - `inventory` is the window state behind `bot.inventory`, and the two operations an
  *    explicit meal is made of, `bot.equip` and `bot.consume`.
  *  - `simple_inventory` is what `inventory`'s own `equip` is defined in.
+ *  - `physics` is the client-side simulation, and it is the one plugin here that is not
+ *    only a reader. A player's movement in Minecraft is *client*-simulated: there is no
+ *    "server, please walk me there" packet, so a body that can be asked to walk has to
+ *    step, fall, collide and report its own position, and `physics` is where all of that
+ *    is - `physicsTick`, `bot.physics`, `setControlState`, `look`, and the clientbound
+ *    `position` handler that both records where the server put the body and writes the
+ *    `teleport_confirm` the protocol demands. Simulating is the client's role rather
+ *    than a decision, and nothing is simulated or written until the server has
+ *    teleported the body once: `shouldUsePhysics` starts false and only that handler
+ *    turns it on.
  *
- * Everything left out is a choice this process must not make. `physics` runs a movement
- * interval and sends autonomous position updates; `kick` performs an automatic respawn;
- * `game` writes the vanilla client's respawn on a `win_game` game-state change; and the
- * rest are action plugins (dig, place, craft, chat, villager trading, creative mode)
- * that exist to do things in the world.
+ * Everything left out is a choice this process must not make. `kick` performs an
+ * automatic respawn; `game` writes the vanilla client's respawn on a `win_game`
+ * game-state change; and the rest are action plugins (dig, place, craft, chat, villager
+ * trading, creative mode) that exist to do things in the world.
  *
- * The line is drawn per *plugin* and not per method, and two of the plugins above bring
+ * The line is drawn per *plugin* and not per method, and three of the plugins above bring
  * actions with them that nothing here wants: `entities` defines `bot.attack`, `bot.mount`
- * and `bot.useOn` beside the entity index, and `simple_inventory` defines `bot.toss` and
- * `bot.tossStack` beside the `equip` a meal needs. They cannot be left behind - the index
- * and `equip` are exactly what a `sense` and an `eat` are read and carried out through -
- * so what keeps them from being taken is that no operation on this wire calls one. That is
- * the *wire* being five operations rather than a list of methods being withheld, which is
- * why it is pinned as behaviour in `test/plugins.test.js` rather than stated here alone.
- * Note that `bot.quit` is *not* among them: it is `kick`'s, and `kick` is not loaded, which
- * is why `quitBot` cannot rely on it.
+ * and `bot.useOn` beside the entity index, `simple_inventory` defines `bot.toss` and
+ * `bot.tossStack` beside the `equip` a meal needs, and `physics` defines `bot.elytraFly`
+ * beside the simulation a walk needs. They cannot be left behind - the index, `equip` and
+ * the simulation are exactly what a `sense`, an `eat` and a `moveTo` are read and carried
+ * out through - so what keeps them from being taken is that no operation on this wire
+ * calls one. That is the *wire* being eight operations rather than a list of methods being
+ * withheld, which is why it is pinned as behaviour in `test/plugins.test.js` rather than
+ * stated here alone. Note that `bot.quit` is *not* among them: it is `kick`'s, and `kick`
+ * is not loaded, which is why `quitBot` cannot rely on it.
  *
  * `end`, `error` and `connect` are wired to the raw client by the loader itself and need
- * no plugin at all. `login`, `bot.game` and the clientbound `position` packet are
- * `body/src/gamestate.js`, which is the reporting half of `game` and `physics` with none
- * of the deciding half - and which that file, not this one, states the reasons for.
+ * no plugin at all. `login` and `bot.game` are `body/src/gamestate.js`, which is the
+ * reporting half of `game` with none of the deciding half - and which that file, not this
+ * one, states the reasons for.
  *
- * Two loaded plugins write a packet unasked, and both are protocol flow control rather
- * than gameplay. `blocks` answers a chunk batch with `chunk_batch_received`, which is
- * how the server is told what rate to send terrain at; without it a body is sent one
- * batch and no more. `inventory` answers a window's `state_id` when it acknowledges a
- * click, which is only reached by a click this process makes on purpose. Neither is a
- * choice about the world, in the same category as the `keep_alive` minecraft-protocol's
- * own client answers below any plugin
- * (`minecraft-protocol/src/client/keepalive.js`).
+ * Three loaded plugins write a packet unasked, and none of the three is a choice about
+ * the world. `blocks` answers a chunk batch with `chunk_batch_received`, which is how the
+ * server is told what rate to send terrain at; without it a body is sent one batch and no
+ * more. `inventory` answers a window's `state_id` when it acknowledges a click, which is
+ * only reached by a click this process makes on purpose. And `physics` sends the client's
+ * own position at least once a second for as long as the body is alive, which is what
+ * every Minecraft client does and what the server needs to know where the body is - it
+ * reports where the simulation left the body rather than asking to be somewhere else. All
+ * three are in the same category as the `keep_alive` minecraft-protocol's own client
+ * answers below any plugin (`minecraft-protocol/src/client/keepalive.js`).
  */
 const INTERNAL_REPORTING_PLUGINS = Object.freeze([
   'blocks',
   'entities',
   'health',
   'inventory',
+  'physics',
   'simple_inventory',
   'time'
 ])
@@ -448,13 +467,23 @@ function createBody (options) {
   // instead, which is the truthful answer: a body with its mouth full is not ready to be
   // given something else to eat.
   let eating = false
-  // The slots recent sense answers offered, which is the whole of what makes a slot handle
-  // request-scoped. One memory for the whole body, so no number of peers can make it grow,
-  // but every entry in it names the connection the answer went out on as well as the
-  // request id: two of the connections this process allows may each sense under one id, and
-  // a handle that meant different slots on two sockets would be a handle that named
-  // nothing. `eating.js` carries why.
+  // What recent sense answers offered - the slots an eat may name, and the entities a flee
+  // may - which is the whole of what makes either handle request-scoped. One memory for the
+  // whole body, so no number of peers can make it grow, but every entry in it names the
+  // connection the answer went out on as well as the request id: two of the connections this
+  // process allows may each sense under one id, and a handle that meant different things on
+  // two sockets would be a handle that named nothing. `senses.js` carries why.
   const offered = senseMemory()
+  // The request-scoped wrapper around the pathfinder, built with the client and holding at
+  // most one accepted movement. Undefined until then, so a movement request that arrives
+  // before the body is `ready` is refused by the state check rather than by its absence.
+  let movement
+  // Which control connection the movement in flight belongs to, and undefined when none is.
+  // The wrapper owns *whether* a movement is running, which is what refuses a takeover; this
+  // is only who to stop it for, so a connection closing takes down its own route and never a
+  // peer's. Written where the request is accepted rather than inside the wrapper, because a
+  // connection is a fact about this file's control channel and not about walking.
+  let movementOwner
   const sockets = new Set()
   const server = net.createServer({ allowHalfOpen: false }, (socket) => accept(socket))
   server.on('error', failControlServer)
@@ -549,6 +578,12 @@ function createBody (options) {
     silenceDependencyDebug(environment)
     const launch = createBot ?? require('mineflayer').createBot
     bot = launch(botOptionsFor(configuration))
+    // Loaded here rather than through `botOptionsFor`'s plugin table, because the pathfinder
+    // is a third-party plugin and that table is the list of the client library's *own*
+    // plugins - the one place the report-against-act rule is stated. `installMovement` only
+    // registers it and builds the wrapper; nothing is configured until a request arrives, for
+    // the reason `movement.js` gives about `bot.pathfinder` not existing yet.
+    movement = installMovement(bot)
     follow(bot)
   }
 
@@ -588,10 +623,19 @@ function createBody (options) {
    * listener may answer `stopping` by stopping again - the entry point does exactly
    * that, to exit - and a re-entrant call has to be handed this same promise.
    * Announced first, it would see no promise yet and close everything a second time.
+   *
+   * A movement in flight is stopped first of all, before the client is touched. Its own
+   * deadline is a `setTimeout` that is deliberately not unref'd, so a route left running
+   * would hold this process open for whatever is left of [MAX_MOVE_DEADLINE_MS] after
+   * everything else had closed - and the controller would get no answer to a request it is
+   * still holding an id for. Stopped here, the request is answered `cancelled` on a socket
+   * the control channel has not closed yet, because Minecraft goes first and the sockets
+   * are flushed after it.
    */
   function stop () {
     if (stopped !== undefined) return stopped
     closing = true
+    movement?.halt()
     let settle
     stopped = new Promise((resolve) => { settle = resolve })
     transition('stopping')
@@ -685,8 +729,15 @@ function createBody (options) {
       sockets.delete(socket)
       // Nothing can name one of this connection's sense answers again, so keeping them
       // would spend the body's bounded memory on handles no controller can still eat
-      // against.
+      // or flee against.
       offered.forget(session)
+      // A movement this connection asked for is stopped with it, because the answer to it
+      // would have gone out here and now cannot. Left running, a body would keep walking a
+      // route no controller is waiting for, hold the wrapper's one movement slot against the
+      // next connection, and be refused `notReady` for a request nothing is still driving.
+      // Owning at most one movement is what makes this sound: there is no other connection's
+      // route to stop by mistake.
+      if (movementOwner === session) movement?.halt()
     })
     if (sockets.size >= MAX_CONTROL_CONNECTIONS) {
       refuse(socket, session, { code: 'tooManyRequests', close: true })
@@ -795,7 +846,7 @@ function createBody (options) {
   }
 
   /**
-   * The five operations of this generation.
+   * The eight operations of this generation.
    *
    * A handshake is answered first, and refused while stopping: a process that has
    * begun leaving has nothing true to say about the generation it is agreeing to.
@@ -808,12 +859,15 @@ function createBody (options) {
    * was - a controller that retried a shutdown it had not yet seen answered, or
    * whose acknowledgement was lost with its connection, would be told its request
    * was rejected by a process that was in fact doing exactly what it asked. Every
-   * other operation genuinely cannot be answered while stopping, so all three are
-   * refused there: a status would report a process that is going away, and a sense or
-   * an eat would read or use a player that is being taken out of the world.
+   * other operation genuinely cannot be answered while stopping, so all of them are
+   * refused there: a status would report a process that is going away, and a sense, an
+   * eat or a movement would read, use or walk a player that is being taken out of the
+   * world. A halt is refused with them rather than let through as a courtesy, because
+   * `stop` has already halted whatever was running - so the honest answer to a halt
+   * arriving after it is that this process is going away, not `stopped: false`.
    *
    * A status is the residual rather than a branch of its own, which is total because
-   * `decodeRequest` admits exactly `OPERATIONS` and the four above are the rest of
+   * `decodeRequest` admits exactly `OPERATIONS` and the seven above are the rest of
    * them.
    */
   function answer (socket, session, request, requestId) {
@@ -841,6 +895,8 @@ function createBody (options) {
     }
     if (op === 'sense') return sense(socket, session, request, requestId)
     if (op === 'eat') return eat(socket, session, request, requestId)
+    if (op === 'moveTo' || op === 'flee') return move(socket, session, request, requestId)
+    if (op === 'halt') return halt(socket, requestId)
     const { stateMs, uptimeMs } = snapshot()
     return write(socket, statusReport({
       requestId,
@@ -876,10 +932,18 @@ function createBody (options) {
       return refuse(socket, session, { code: 'notReady', requestId })
     }
     // Remembered against the connection this answer goes out on as well as the request id,
-    // because that pair is the round trip a slot handle is scoped to: the duplicate-id
-    // guard is `session.seen`, which is per connection, so an id alone names an answer
-    // another peer may have given.
-    offered.remember(session, requestId, answer.inventory)
+    // because that pair is the round trip a handle is scoped to: the duplicate-id guard is
+    // `session.seen`, which is per connection, so an id alone names an answer another peer
+    // may have given.
+    //
+    // Both kinds of handle are remembered in one call, which `senses.js` states as an
+    // invariant rather than tidiness: this one answer offers slots an eat may name and
+    // entities a flee may, and a memory that took one and not the other would resolve a
+    // flight and refuse a meal off the same frame.
+    offered.remember(session, requestId, {
+      inventory: answer.inventory,
+      entityIds: answer.entityIds
+    })
     return write(socket, answer.frame)
   }
 
@@ -906,9 +970,18 @@ function createBody (options) {
   function senseAnswer (request, requestId) {
     if (state !== 'ready') return undefined
     try {
-      const reading = senseReading(bot, { radius: request.radius, limit: request.limit })
-      if (reading === undefined) return undefined
-      return { inventory: reading.inventory, frame: senseReport({ requestId, agentId, ...reading }) }
+      const read = senseReading(bot, { radius: request.radius, limit: request.limit })
+      if (read === undefined) return undefined
+      const { reading, entityIds } = read
+      // Only the reading is spread into the frame. `entityIds` is the client library's own
+      // private numbering and may not reach the wire, so it comes back beside the frame and
+      // travels no further than `offered`; `sensing.js` carries why the two are named rather
+      // than spread into one object.
+      return {
+        inventory: reading.inventory,
+        entityIds,
+        frame: senseReport({ requestId, agentId, ...reading })
+      }
     } catch {
       return undefined
     }
@@ -993,8 +1066,9 @@ function createBody (options) {
       const report = await eatFromSlot(bot, {
         // Resolved against this connection's own answers, so a sense id another peer used
         // is `senseForgotten` here rather than a snapshot of an inventory this controller
-        // was never shown.
-        offered: offered.recall(session, request.senseId),
+        // was never shown. Only the slots of that answer: its entity handles are a flee's
+        // and are untouched by a meal.
+        offered: offered.recall(session, request.senseId)?.slots,
         slot: request.slot
       })
       if (report?.outcome === 'eaten') offered.spend(session, request.senseId, request.slot)
@@ -1008,6 +1082,120 @@ function createBody (options) {
       eating = false
     }
     return refuse(socket, session, { code: 'notReady', requestId })
+  }
+
+  /**
+   * Takes one movement - a walk or a flight - and answers it later.
+   *
+   * **A takeover is refused rather than served, and the wrapper is what refuses it.** One
+   * accepted request owns the body's one path for as long as it runs, so a second `moveTo`
+   * or `flee` arriving over it is answered `notReady` on whichever connection sent it and
+   * changes nothing about the route already walking. That is the same shape as the one-meal
+   * rule above and refused for a sharper reason: two goals on one navigator is not a
+   * confused answer but a body walking somewhere neither request asked for. A controller
+   * that means to replace a movement sends `halt` and then its next request, so the
+   * replacement is two decisions on the wire rather than one silent one.
+   *
+   * The wrapper's `undefined` covers both that refusal and a body whose own position the
+   * client library cannot state, and `notReady` is the truthful answer to either: ask again.
+   *
+   * A flight's threat is resolved out of this connection's own sense answers, the way a
+   * meal's slot is, so a sense id another peer used is `senseForgotten` rather than an
+   * ordinal into a scene this controller was never shown. Only the `entityIds` of that
+   * answer: its slot offers are a meal's.
+   */
+  function move (socket, session, request, requestId) {
+    if (state !== 'ready' || movement === undefined) {
+      return refuse(socket, session, { code: 'notReady', requestId })
+    }
+    const walking = request.op === 'moveTo'
+      ? movement.moveTo({
+        destination: request.destination,
+        tolerance: request.tolerance,
+        timeoutMs: request.timeoutMs,
+        sprint: request.sprint
+      })
+      : movement.flee({
+        offered: offered.recall(session, request.senseId)?.entityIds,
+        entity: request.entity,
+        distance: request.distance,
+        timeoutMs: request.timeoutMs,
+        sprint: request.sprint
+      })
+    if (walking === undefined) {
+      return refuse(socket, session, { code: 'notReady', requestId })
+    }
+    movementOwner = session
+    // Nothing awaits this here, for the reason `eat` gives: the answer goes on the socket
+    // rather than to a caller, so its own residual failure is caught rather than left to
+    // become an unhandled rejection.
+    settleMovement(socket, session, request, requestId, walking).catch(() => {})
+    return true
+  }
+
+  /**
+   * Waits out one movement and answers what became of it.
+   *
+   * `walking` is awaited whether the wrapper answered with a report or with a promise of
+   * one: a request refused by a bound before anything moved - a destination past the reach,
+   * a threat handle that resolves to nothing - is settled inside the frame that asked for
+   * it, and every other movement is settled when it stops. Both are one answer on one
+   * socket, which is what keeps a controller from having to tell the two apart.
+   *
+   * Which encoder is used is the request's own operation and never the report's shape,
+   * because the two reports are different frames rather than one frame with optional
+   * fields: `fleeReport` requires the separation pair and `moveReport` has no place for it.
+   * The wrapper is what keeps that relation - it measures separation only for a movement
+   * given a threat, and only `flee` gives it one - so a `moveTo` cannot produce a report the
+   * flee encoder would accept, or the reverse.
+   *
+   * **`notReady` is honest here in a way it is not after a meal.** A movement that cannot be
+   * reported has still moved the body, but nothing about it was spent: a destination is
+   * absolute, so re-asking walks whatever is left of the way, and an entity handle is not
+   * consumed by a flight, so re-asking runs from the same creature again. The only way this
+   * is reached is a body whose own position the library can no longer state - it has left the
+   * world - which is exactly the case "ask again" describes.
+   *
+   * Nothing is logged when this throws, for the reason `settleMeal` gives: the only thing
+   * there would be to log is unbounded text from below this process.
+   */
+  async function settleMovement (socket, session, request, requestId, walking) {
+    try {
+      const report = await walking
+      if (report !== undefined) {
+        const frame = request.op === 'moveTo'
+          ? moveReport({ requestId, agentId, ...report })
+          : fleeReport({ requestId, agentId, ...report })
+        return write(socket, frame)
+      }
+    } catch {
+      // Answered as `notReady` below, like any other movement this body cannot state.
+    } finally {
+      movementOwner = undefined
+    }
+    return refuse(socket, session, { code: 'notReady', requestId })
+  }
+
+  /**
+   * Stops whatever movement is running, and says whether there was one.
+   *
+   * **A halt is about the body's one path rather than about a handle, so it carries none and
+   * is not scoped to the connection that started the movement.** Answering a peer's halt
+   * `stopped: false` would be a lie about the body - something was moving - and there is no
+   * second field to say "not yours" in. That is no wider a wire than it already is: any peer
+   * that has handshaken can `shutdown` the whole process, so one that can stop a route can
+   * already do strictly more than that. A socket *closing* is the opposite case and is scoped,
+   * because a close is not a request and may not act on a peer's behalf.
+   *
+   * The movement it stops gets its own answer, on its own socket, with outcome `cancelled` -
+   * so a cancellation is two frames stating two different facts rather than one frame the
+   * mover never hears about. Ordering between them is the event loop's and is not a property
+   * a controller may rely on: this answer is written synchronously and the mover's resolves a
+   * microtask later, but both go out.
+   */
+  function halt (socket, requestId) {
+    const stopped = movement?.halt() ?? false
+    return write(socket, haltReport({ requestId, agentId, stopped }))
   }
 
   /**
