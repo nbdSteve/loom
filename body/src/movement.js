@@ -18,6 +18,30 @@
  * around a library that has none: bounds, one owner, one answer, deterministic
  * cancellation, and four measurements.
  *
+ * **The simulation is request-scoped, and that is what keeps "nothing runs of its own accord"
+ * true of a process that can walk.** Mineflayer's `physics` plugin is not one of the process's
+ * resident reporting plugins and must not become one: it steps, falls, collides and writes the
+ * client's own position roughly once a second, of nobody's asking, which is exactly the
+ * autonomy this package refuses. It is loaded here instead, beside the pathfinder, because
+ * this is the module that needs it - and [scopedSimulation] holds both halves of it shut,
+ * `bot.physicsEnabled` false and every packet in [MOVEMENT_REPORT_PACKETS] dropped at the
+ * client seam, unless one accepted request owns the path. The gate is taken at the moment a
+ * route is handed to the library and released in [createMovement]'s `settle`, which every
+ * ending goes through - so an arrival, a refusal, a deadline, a cancellation, a replacement, a
+ * lost connection and a throw from the library all stop it, on one path rather than one per
+ * branch. It is released *against the token that took it*, so a settle arriving after a later
+ * request has taken the path over stops nothing of that later request's.
+ *
+ * One part of it is the library's and cannot be scoped: the plugin arms a 50 ms interval on
+ * the bot's own `login` and clears it only from `end`, with no supported way to stop and start
+ * it again. So what a request scopes is what that interval *does*, and with nothing in flight
+ * it does nothing at all - no `physicsTick`, no step, no packet. `movement.test.js` proves
+ * that by counting ticks and packets across every ending rather than by reading this.
+ *
+ * The consequence is deliberate rather than a gap: a body the server left in mid-air stays
+ * there until a request owns it, which is the state this process was in before it could walk
+ * at all. Falling is simulation, and simulation is a request's.
+ *
  * **Every movement-policy field is set explicitly, because the library's defaults are
  * permissive.** `new Movements(bot)` arrives willing to dig, pillar, scaffold, parkour,
  * sprint, push through entities and drop four blocks. Loom wants a body that walks and
@@ -55,14 +79,16 @@
  * stopping dead, which is vanilla behaviour and not a live movement control.
  *
  * **`undefined` out of [createMovement]'s three functions always means *ask again*.** It has
- * three causes and they share that meaning honestly: a movement already owns the path; the
- * library has not injected the pathfinder yet; or the body cannot state a bounded position,
- * which is a body that has died or disconnected. None of the four readings a report carries
- * may be invented, so a body that cannot measure where it is refuses the answer rather than
- * defaulting one - the rule `sensing.js` states and `eating.js` inherits.
+ * four causes and they share that meaning honestly: a movement already owns the path; the
+ * library has not injected the pathfinder yet; the body cannot state a bounded position, which
+ * is a body that has died or disconnected; or a call into the library threw, which is a request
+ * nothing was searched for and nothing was left running by. None of the four readings a report
+ * carries may be invented, so a body that cannot measure where it is refuses the answer rather
+ * than defaulting one - the rule `sensing.js` states and `eating.js` inherits.
  */
 
 const { performance } = require('node:perf_hooks')
+const physics = require('mineflayer/lib/plugins/physics')
 const { pathfinder, Movements, goals } = require('mineflayer-pathfinder')
 const { positionOf } = require('./sensing')
 
@@ -152,6 +178,73 @@ const SEARCH_RADIUS_BLOCKS = 64
  * Loom asked for. The library's default of four is exactly the height that starts to hurt.
  */
 const MAX_DROP_BLOCKS = 3
+
+/**
+ * Every packet the client writes to say where its own simulation left the body.
+ *
+ * A closed set, because it is what [scopedSimulation] drops while nothing owns the path and
+ * so is the whole of "the process writes no movement packet unasked". `flying` is in it and is
+ * the one a reader would miss: it is the report the plugin writes when neither the position
+ * nor the facing changed, which is precisely the unasked heartbeat. `teleport_confirm` is
+ * deliberately *not* in it - an unconfirmed teleport leaves the server ignoring the client, so
+ * it is the protocol's own reply to something the server did rather than a report of the
+ * body's, and it is written whether or not a request is in flight.
+ */
+const MOVEMENT_REPORT_PACKETS = Object.freeze(['position', 'position_look', 'look', 'flying'])
+
+/**
+ * The gate that makes the client's simulation a request's rather than the process's.
+ *
+ * Two halves, because the plugin has two and each is reached by its own branch of its own
+ * interval: `bot.physicsEnabled` is what gates the step simulation and the `physicsTick` it
+ * emits, and the packet filter is what gates the position report - which the plugin writes on
+ * a branch `physicsEnabled` never reaches, so turning the simulation off alone still left a
+ * `position` packet going out once a second with nothing asking for it.
+ *
+ * The filter is installed once, on the client, and is a *drop* rather than a refusal: the
+ * plugin has no error path for a packet it could not send, and there is nothing to tell it
+ * anyway - with no request in flight nothing has moved, so what is dropped is a restatement of
+ * a position the server already has.
+ *
+ * A bot with no client to write through gets the inert gate instead, which is not a special
+ * case so much as the honest answer for one: a body that cannot write a packet has no
+ * simulation to scope. That is what the wrapper's own unit cases run against.
+ */
+function scopedSimulation (bot) {
+  const client = bot._client
+  if (client === null || client === undefined || typeof client.write !== 'function') {
+    return inertSimulation()
+  }
+  const reported = client.write.bind(client)
+  let owner
+  client.write = (name, parameters) => {
+    if (owner === undefined && MOVEMENT_REPORT_PACKETS.includes(name)) return undefined
+    return reported(name, parameters)
+  }
+  return {
+    take (token) {
+      owner = token
+      bot.physicsEnabled = true
+    },
+    /**
+     * Closes the gate, if `token` is still what opened it.
+     *
+     * Keyed on the token for the reason the module header gives, and idempotent in both
+     * directions: a second release of the same token finds the gate already shut, and a
+     * release of a superseded one finds a token that is not its own.
+     */
+    release (token) {
+      if (owner !== token) return
+      owner = undefined
+      bot.physicsEnabled = false
+    }
+  }
+}
+
+/** A gate for a bot with nothing to gate: every call is a no-op. */
+function inertSimulation () {
+  return { take () {}, release () {} }
+}
 
 /** Straight-line distance between two positions, in blocks. */
 function blocksApart (one, other) {
@@ -271,10 +364,20 @@ function applyPathfinderPolicy (finder) {
  * The request-scoped wrapper: `moveTo`, `flee`, `halt`, and the one owner between them.
  *
  * `now` is injected for the reason `body.js`'s is - `elapsedMs` is a measurement, and a
- * measurement is only proven by being driven.
+ * measurement is only proven by being driven. `simulation` is injected because the gate needs
+ * a client to write through and this wrapper does not: [installMovement] is where the real one
+ * is built, and a wrapper handed none scopes nothing.
  */
-function createMovement (bot, { now = () => performance.now() } = {}) {
-  /** The request that owns the path, or undefined when the body is not moving. */
+function createMovement (bot, { now = () => performance.now(), simulation = inertSimulation() } = {}) {
+  /**
+   * The request that owns the path, or undefined when the body is not moving.
+   *
+   * Carries the run's own `owner` token as well as its cancellation, because that token is the
+   * one identity behind all three effects an accepted request has: it occupies this slot, it
+   * holds the simulation gate open, and it is what `body.js` records the asking connection
+   * against. One token means a settle can be checked against the current holder rather than
+   * assumed to be it.
+   */
   let running
 
   /** Where the body stands, as the three numbers the wire carries, or undefined. */
@@ -328,8 +431,17 @@ function createMovement (bot, { now = () => performance.now() } = {}) {
    * other two the deadline is the backstop and `timedOut` is not a lie about a body that
    * stopped existing - and every listener that is not attached is one fewer thing
    * cancellation has to prove it removed.
+   *
+   * **Every call into the third-party library is guarded, because this runs inside a socket
+   * `data` listener.** There an exception is not a refused request but the end of the process,
+   * taking every other connection with it and printing unbounded text from below this process
+   * on the way out - which in a permadeath run is an agent's life spent on one movement
+   * request. That is the rule `senseAnswer` and `settleMeal` already state, and the three calls
+   * here obey it: a throw from the policy build, from `setMovements` or from `setGoal` leaves
+   * `undefined`, which `body.js` refuses as `notReady`, with the gate closed again, the
+   * deadline disarmed, no listener attached and nothing of the failure on the wire or in a log.
    */
-  function walk ({ goal, sprint, timeoutMs, threat }) {
+  function walk ({ goal, sprint, timeoutMs, threat, owner = {} }) {
     const finder = bot.pathfinder
     if (finder === null || finder === undefined) return undefined
     const from = standing()
@@ -338,8 +450,13 @@ function createMovement (bot, { now = () => performance.now() } = {}) {
     const seen = threat === undefined ? undefined : positionOf(threat.position)
     const separationAt = seen === undefined ? undefined : blocksApart(from, seen)
     const state = { travelled: 0, last: from, stalls: 0, seen, settled: false }
-    applyPathfinderPolicy(finder)
-    const movements = applyMovementPolicy(new Movements(bot), { sprint })
+    let movements
+    try {
+      applyPathfinderPolicy(finder)
+      movements = applyMovementPolicy(new Movements(bot), { sprint })
+    } catch {
+      return undefined
+    }
     return new Promise((resolve) => {
       const timer = setTimeout(() => settle('timedOut'), timeoutMs)
 
@@ -360,6 +477,21 @@ function createMovement (bot, { now = () => performance.now() } = {}) {
         return answer
       }
 
+      /**
+       * The one ending, whatever ended it.
+       *
+       * Every outcome this request can reach after it took the path comes through here - the
+       * arrival, the search's refusal, the stall bound, the travel bound, the deadline and a
+       * cancellation - which is what lets the gate be closed on one path rather than one per
+       * branch. Ordered: the listeners go first so the teardown's own events are not observed,
+       * the route is dropped next, and the simulation is stopped after it, because dropping
+       * the route is what clears the body's controls and that still wants a live client.
+       *
+       * The route is dropped inside a guard for the reason [walk]'s header gives, and the two
+       * things that must not be skipped are after it: a throw from the library here would
+       * otherwise leave the gate open and the promise unsettled, so the request would never be
+       * answered and the body would keep simulating with nothing owning it.
+       */
       function settle (outcome) {
         if (state.settled) return
         state.settled = true
@@ -368,8 +500,13 @@ function createMovement (bot, { now = () => performance.now() } = {}) {
         bot.off('path_update', searched)
         bot.off('path_reset', abandoned)
         clearTimeout(timer)
-        finder.setGoal(null)
-        running = undefined
+        try {
+          finder.setGoal(null)
+        } catch {
+          // Nothing to report and nothing to log: see [walk]'s header.
+        }
+        simulation.release(owner)
+        if (running?.owner === owner) running = undefined
         resolve(report(outcome))
       }
 
@@ -412,13 +549,32 @@ function createMovement (bot, { now = () => performance.now() } = {}) {
         if (state.stalls > MAX_STALL_RETRIES) settle('stalled')
       }
 
-      finder.setMovements(movements)
-      finder.setGoal(goal)
+      // The moment this request takes the path, and so the moment the body starts being
+      // simulated at all. Guarded with the two library calls it belongs beside, and unwound
+      // whole if either throws: nothing was searched for, so nothing may be left running.
+      try {
+        simulation.take(owner)
+        finder.setMovements(movements)
+        finder.setGoal(goal)
+      } catch {
+        clearTimeout(timer)
+        // Best effort, in its own guard: the throw may have been `setGoal` itself, and a goal
+        // left on the library would be a route with no owner - which is the one thing this
+        // wrapper exists to make impossible.
+        try {
+          finder.setGoal(null)
+        } catch {
+          // Nothing to report and nothing to log: see this function's header.
+        }
+        simulation.release(owner)
+        resolve(undefined)
+        return
+      }
       bot.on('physicsTick', stepped)
       bot.on('goal_reached', reached)
       bot.on('path_update', searched)
       bot.on('path_reset', abandoned)
-      running = { halt: () => settle('cancelled') }
+      running = { owner, halt: () => settle('cancelled') }
     })
   }
 
@@ -430,14 +586,19 @@ function createMovement (bot, { now = () => performance.now() } = {}) {
      * is searched for, so a destination the body was never going to reach costs no search
      * time. Distance is a straight line and all three axes count, because the bound it is
      * measured against is a walk and a walk is never shorter than the line.
+     *
+     * `owner` is the caller's own token for this request, and is optional because only a
+     * caller with something else to key on it - `body.js` keys the asking connection - has one
+     * to give. Given none, the run mints its own, so the slot and the simulation gate are
+     * keyed either way.
      */
-    moveTo ({ destination, tolerance, timeoutMs, sprint }) {
+    moveTo ({ destination, tolerance, timeoutMs, sprint, owner }) {
       if (running !== undefined) return undefined
       const from = standing()
       if (from === undefined) return undefined
       if (blocksApart(from, destination) > MOVE_REACH_BLOCKS) return unmoved('outOfRange')
       const [x, y, z] = destination
-      return walk({ goal: new goals.GoalNear(x, y, z, tolerance), sprint, timeoutMs })
+      return walk({ goal: new goals.GoalNear(x, y, z, tolerance), sprint, timeoutMs, owner })
     },
 
     /**
@@ -457,7 +618,7 @@ function createMovement (bot, { now = () => performance.now() } = {}) {
      * against is the live reading instead - see [walk]'s per-tick measurement - so the
      * snapshot bounds the search and never the report.
      */
-    flee ({ offered, entity, distance, timeoutMs, sprint }) {
+    flee ({ offered, entity, distance, timeoutMs, sprint, owner }) {
       if (running !== undefined) return undefined
       if (offered === undefined) return unmoved('senseForgotten')
       const named = offered[entity]
@@ -470,7 +631,9 @@ function createMovement (bot, { now = () => performance.now() } = {}) {
         : positionOf(tracked.position)
       if (seen === undefined) return unmoved('threatGone')
       const near = new goals.GoalNear(seen[0], seen[1], seen[2], distance)
-      return walk({ goal: new goals.GoalInvert(near), sprint, timeoutMs, threat: tracked })
+      return walk({
+        goal: new goals.GoalInvert(near), sprint, timeoutMs, threat: tracked, owner
+      })
     },
 
     /**
@@ -489,23 +652,45 @@ function createMovement (bot, { now = () => performance.now() } = {}) {
   }
 }
 
+/** The one wrapper each bot has, so a second install cannot mint a second owner of one path. */
+const installations = new WeakMap()
+
 /**
- * Loads the pathfinder into `bot` and answers the wrapper around it.
+ * Loads the two plugins a walk needs into `bot` and answers the wrapper around them.
  *
  * Safe to call the moment the bot exists, before it has connected: Mineflayer defers every
  * plugin's `inject` to its own `inject_allowed` event, which fires after `bot.registry` is
- * assigned - which is what the pathfinder's `inject` needs. Everything this module does with
+ * assigned - which is what both plugins' `inject` needs. Everything this module does with
  * `bot.pathfinder` therefore happens per request, where the plugin is certain to be there.
+ *
+ * Both are loaded here through `bot.loadPlugin`, which is a separate seam from
+ * `loadInternalPlugins` and leaves `body.js`'s own plugin table - the statement of which of the
+ * *client library's* plugins merely report - untouched. `physics` is one of the library's own
+ * and is loaded from here anyway, because it is neither a reporter nor a choice: it is the
+ * simulation this module scopes, and the module that scopes something is the honest place to
+ * load it. The order is the order it is needed in, since the pathfinder drives what physics
+ * defines.
+ *
+ * **Idempotent, and that is an invariant rather than a convenience.** `bot.pathfinder` has
+ * exactly one goal and the client has one position, so two wrappers over one bot would be two
+ * owners of one path - precisely what the single-owner rule exists to prevent - and their two
+ * gates would each hold the other's shut. One bot, one wrapper.
  */
 function installMovement (bot, options) {
+  const installed = installations.get(bot)
+  if (installed !== undefined) return installed
+  bot.loadPlugin(physics)
   bot.loadPlugin(pathfinder)
-  return createMovement(bot, options)
+  const movement = createMovement(bot, { simulation: scopedSimulation(bot), ...options })
+  installations.set(bot, movement)
+  return movement
 }
 
 module.exports = {
   MAX_DROP_BLOCKS,
   MAX_STALL_RETRIES,
   MAX_TRAVEL_BLOCKS,
+  MOVEMENT_REPORT_PACKETS,
   MOVE_REACH_BLOCKS,
   SEARCH_BUDGET_MS,
   SEARCH_RADIUS_BLOCKS,

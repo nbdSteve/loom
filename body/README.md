@@ -273,8 +273,10 @@ reported, and a second `halt` after it answers `stopped` false.
 - `src/movement.js` - the request scope around `mineflayer-pathfinder`: the whole movement
   policy stated field by field, the search settings, and the one owner, four measurements
   and deterministic cancellation the library has no notion of. Nothing in it searches,
-  steps, jumps, falls or sends a movement packet. Read its header before changing what a
-  body may be asked to walk.
+  steps, jumps, falls or sends a movement packet. It is also where Mineflayer's own
+  `physics` plugin is loaded and held shut, because that plugin is the client-side
+  simulation a walk needs and is the one thing in the process that would act unasked.
+  Read its header before changing what a body may be asked to walk.
 - `src/gamestate.js` - the two things no loaded plugin provides and the one plugin this
   process may not load reports: the login event, and the world the player is in. It starts
   no timer and sends no packet of its own accord. The clientbound `position` packet is
@@ -327,9 +329,22 @@ reported, and a second `halt` after it answers `stopped` false.
 **It holds no policy, and that is what it is for.**
 The line every rule below is drawn on is **report against act**: this process reads the
 state the server sends of its own accord and answers the operations it is asked for, and
-it runs no loop, no timer and no gameplay decision of its own.
+it runs no loop and no gameplay decision of its own.
 So it cannot choose a meal, a threat, a resource, a target, a destination, or a fight, and
 cannot do repeated work of its own.
+
+**Every timer in the process either bounds a request a controller asked for, or does nothing
+until one is in flight.** The first kind is a movement's own deadline and a meal's wait for
+the slot the server restates. The second is one timer and it is the client library's:
+Mineflayer's `physics` plugin arms a 50 ms interval on the bot's own `login` and clears it
+only when the connection ends, with no supported way to stop and start it again - so that
+interval is unavoidable and is instead made *inert*. With no `moveTo` or `flee` in flight the
+body is not stepped, no `physicsTick` is emitted, and every packet that would report where a
+step left the body is dropped before it reaches the socket. `src/movement.js` owns that scope
+and `test/movement.test.js` proves it by counting simulated ticks and written packets across
+every way a request can end, rather than by reading the source.
+The consequence is deliberate: a body the server left in mid-air stays there until a request
+owns it. Falling is simulation, and simulation is a request's.
 **One plugin that decides nothing is installed, and the line is drawn per plugin rather
 than per method.**
 `mineflayer-pathfinder` *searches* - it answers "is there a way from here to the block you
@@ -346,10 +361,10 @@ gameplay policy in the one place that must hold none.
 
 **All five of the operations that touch the world are answer-only, which is a stronger
 statement than "no auto-eat plugin" and "no pathfinder goal loop".**
-There is no threshold, no timer, no target selection and no scan of any kind anywhere in
-`body/`: a starving body with bread in its inventory does nothing at all until a mind names
-one slot, a body with a zombie in front of it stands there until a mind names the zombie,
-and a body nobody asks reads nothing.
+There is no threshold, no target selection and no scan of any kind anywhere in
+`body/`, and no timer that starts anything: a starving body with bread in its inventory does
+nothing at all until a mind names one slot, a body with a zombie in front of it stands there
+until a mind names the zombie, and a body nobody asks reads nothing.
 A route runs only for a destination a frame stated, ends within the bounds that frame
 carried, and is never re-issued: nothing here retries, resumes or walks again of its own
 accord.
@@ -441,40 +456,48 @@ That is `health` for `spawn`, `death`, `bot.health`, `bot.food` and `bot.foodSat
 and `bot.world`, whose `raycast` is what a line of sight is measured with; `time` for
 `bot.time`; `inventory` with `simple_inventory` for `bot.inventory` and the two calls one
 explicit meal is made of - `bot.equip`, which is defined in the second of them, and
-`bot.consume`, which is defined in the first; and `physics`.
-`physics` is the one entry that is not only a reader, and it is not a choice either.
-A player's movement in Minecraft is *client*-simulated - there is no "server, please walk me
-there" packet - so a body that can be asked to walk has to step, fall, collide and report
-its own position, and that plugin is where all of it is.
-Simulating is the client's role rather than a decision, and `body.js`'s own list states the
-rest of why, including the three loaded plugins that write a packet unasked and why none of
-the three is a choice about the world.
+`bot.consume`, which is defined in the first.
+Every entry is a reader, and that is the whole rule the list states.
 Left out are `kick` (an automatic respawn), `game` (the vanilla client's respawn on a
 `win_game` change), and every action plugin.
-The line is drawn per *plugin* rather than per method, though, so three of the ones kept
+The line is drawn per *plugin* rather than per method, though, so two of the ones kept
 bring actions with them that nothing here wants: `entities` defines `bot.attack`,
-`bot.mount` and `bot.useOn` beside the entity index, `simple_inventory` defines `bot.toss`
-and `bot.tossStack` beside the `equip` a meal needs, and `physics` defines `bot.elytraFly`
-beside the simulation a walk needs.
-None of the three can be left behind, because the index, `equip` and the simulation are
-exactly what a `sense`, an `eat` and a `moveTo` are read and carried out through - so what
-keeps those six actions from being taken is that no operation on this wire calls one, which
-is the wire being eight operations rather than a list of methods being withheld.
+`bot.mount` and `bot.useOn` beside the entity index, and `simple_inventory` defines
+`bot.toss` and `bot.tossStack` beside the `equip` a meal needs.
+Neither can be left behind, because the index and `equip` are exactly what a `sense` and an
+`eat` are read and carried out through - so what keeps those five actions from being taken
+is that no operation on this wire calls one, which is the wire being eight operations rather
+than a list of methods being withheld.
 
 `bot.quit` is *not* among them: it is `kick`'s, and `kick` is not loaded, which is why
 this process ends a connection through `bot.end` and a reason of its own.
 `test/plugins.test.js` proves all of it against the real loader, because an option map is
 not evidence about what a loader does with it - including that a whole run of the
-operations calls none of those six actions.
+operations calls none of those actions.
 
-**One third-party plugin is loaded beside that list, on purpose.**
-`mineflayer-pathfinder` is loaded by `src/movement.js` through `bot.loadPlugin`, which is a
-separate seam from `loadInternalPlugins` and leaves that setting off and the list above
-unchanged.
-It is here for the same reason `physics` is: it *searches*, and a search over chunks the
-body already has decides nothing about where to go.
+**Two plugins are loaded beside that list, both by `src/movement.js`, and neither belongs in
+it.**
+Both arrive through `bot.loadPlugin`, which is a separate seam from `loadInternalPlugins` and
+leaves that setting off and the list above unchanged.
+`mineflayer-pathfinder` is the third-party one, and it is affordable for the same reason the
+readers are: it *searches* - it answers "is there a way from here to the block you named, and
+what is it" - and a search over chunks the body already has decides nothing about where to go.
 What it arrives willing to do is another matter, and the movement section below is about
 turning all of that off.
+`physics` is one of Mineflayer's own and is here rather than in the list because it is **not**
+a reader at all: it steps, falls, collides and writes the client's own position roughly once a
+second of nobody's asking, which is the one thing in this process that would act unasked.
+It cannot be left out, because a player's movement in Minecraft is *client*-simulated - there
+is no "server, please walk me there" packet - so a body that can be asked to walk has to
+simulate and report its own position, and that plugin is where all of it is.
+So it is loaded by the module that scopes it: both halves of it are held shut unless one
+accepted `moveTo` or `flee` owns the path, and the timer paragraph above is the whole of what
+that does and does not cover.
+One part of it is unscoped and has to be: the clientbound `position` handler is what moves
+`bot.entity.position` off `(0,0,0)` and what records the facing a meal is sent with, so every
+perception and every meal depends on it whether or not anything is walking.
+It also brings `bot.elytraFly` with it, which is in the same category as the five actions
+above and is reached by no operation for the same reason.
 
 **Mineflayer's own `game` plugin is not loadable here whatever else it is useful for.**
 On a `win_game` game-state change it writes `client_command` back at the server, which is
@@ -485,8 +508,8 @@ deciding half.
 It owns the `login` lifecycle event and the four `bot.game` fields the loaded plugins
 actually read - `dimension`, `minY` and `height` for `blocks`, `gameMode` for `inventory`.
 The clientbound `position` packet is deliberately **not** among them any more.
-It was, while `physics` was left out, and `physics` handles it: that handler is both what
-moves `bot.entity.position` off `(0,0,0)` and what writes the `teleport_confirm` the
+It was, while `physics` was left out entirely, and `physics` handles it: that handler is both
+what moves `bot.entity.position` off `(0,0,0)` and what writes the `teleport_confirm` the
 protocol demands, so a second reader here would confirm one teleport twice rather than
 merely duplicate a read.
 That file's own header is the authority on the sharp edges in it: why it registers no
@@ -498,22 +521,26 @@ What is given up with `game` is the client brand and the `ping`/`pong` latency r
 neither of which this process reports and neither of which keeps a connection alive:
 `keep_alive` is answered by minecraft-protocol's own client, below any plugin.
 
-**Three packets are written that nothing asked for, and every one of them is protocol flow
-control rather than gameplay.**
+**Two packets are written that nothing asked for, and both are protocol flow control rather
+than gameplay.**
 `physics` answers a position report with `teleport_confirm`, because an unconfirmed
-teleport leaves the server ignoring the client; `blocks` answers a terrain batch with
-`chunk_batch_received`, without which terrain stops arriving after the first batch; and
-`physics` sends the client's own position at least once a second for as long as the body is
-alive, because a client that stops reporting where it is has stopped being a client.
-They are in the same category as the `keep_alive` reply above - the protocol's own
+teleport leaves the server ignoring the client; and `blocks` answers a terrain batch with
+`chunk_batch_received`, without which terrain stops arriving after the first batch.
+Both are in the same category as the `keep_alive` reply above - the protocol's own
 handshakes, not choices - and they are the only unasked writes in the process.
+The client's own account of where it is standing used to be a third, written at least once a
+second for as long as the body was alive; it is now written only while a movement request owns
+the path, which is what the timer paragraph above is about.
+`test/plugins.test.js` drives a placed body on real ground for several seconds and asserts
+that the confirmation is the only thing on the wire.
 
 **The route is the library's and the physics is Prismarine's, and what `src/movement.js`
 adds is a request scope the library has none of.**
 Nothing in `body/` searches, steps, jumps, falls or writes a movement packet, and there is
 no A star, no collision, no stepping and no gravity of Loom's anywhere.
-What is added is bounds, one owner, one answer, deterministic cancellation and four
-measurements.
+What is added is bounds, one owner, one answer, deterministic cancellation, four
+measurements, and the request scope around the simulation itself that the timer paragraph
+above states.
 That file's header owns the whole of it and is the authority; what follows is the shape of
 it and the numbers, so a reader knows which rules exist before opening it.
 

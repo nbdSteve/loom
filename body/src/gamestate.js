@@ -26,11 +26,13 @@
  * walk, so this file recorded the server's own answer and wrote the
  * `teleport_confirm` the protocol demands. A body that can be asked to walk needs the
  * plugin, because a player's movement in Minecraft is client-simulated and there is no
- * "server, please walk me there" packet - so `body.js` loads `physics` and this file
+ * "server, please walk me there" packet - so `body/src/movement.js` loads it, under a scope
+ * that keeps its stepping and its position reporting to one accepted request, and this file
  * keeps only the two reports above. Registering a second handler would be a fault
  * rather than a duplication: `physics` writes the same `teleport_confirm` under the
  * same `supportFeature('teleportUsesOwnPacket')` guard, so one teleport would be
- * confirmed twice.
+ * confirmed twice. That handler is the *unscoped* half of the plugin and has to be, since
+ * it is what moves `bot.entity.position` off the origin for every perception.
  *
  * **Facing is recorded by that same handler, and it has to be.** 1.21.1's serverbound
  * `use_item` carries the client's rotation and the server applies it, and `inventory`'s

@@ -37,6 +37,7 @@ const { Vec3 } = require('vec3')
 const {
   MAX_STALL_RETRIES,
   MAX_TRAVEL_BLOCKS,
+  MOVEMENT_REPORT_PACKETS,
   MOVE_REACH_BLOCKS,
   SEARCH_BUDGET_MS,
   SEARCH_RADIUS_BLOCKS,
@@ -58,6 +59,24 @@ const ROUTE_EVENTS = Object.freeze([
 const CONTROLS = Object.freeze([
   'forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak'
 ])
+
+/**
+ * How many times the body has been stepped, and how many times it has said where it is.
+ *
+ * The two halves of the simulation, counted from outside it: `physicsTick` is emitted only
+ * while the step simulation is enabled, and [MOVEMENT_REPORT_PACKETS] is the whole set of
+ * packets that reports where that simulation left the body. Reading both is what makes
+ * "the simulation is a request's" a measurement rather than a claim about a plugin table -
+ * turning one off and leaving the other on is exactly the half-fix this counts against.
+ */
+function simulation (bot, client) {
+  const counted = { ticks: 0 }
+  bot.on('physicsTick', () => { counted.ticks += 1 })
+  return () => ({
+    ticks: counted.ticks,
+    reports: client.writes.filter((write) => MOVEMENT_REPORT_PACKETS.includes(write.name)).length
+  })
+}
 
 /** Where a placed body stands, and what every distance below is measured from. */
 const STANDING = Object.freeze([8.5, 64, 8.5])
@@ -374,6 +393,66 @@ test('cancellation leaves no listener, no goal, no timer and no control', async 
   assert.equal(movement.halt(), false)
 })
 
+test('the simulation runs while a request owns the path and at no other time', async () => {
+  const { bot, client, movement } = await placed()
+  const measured = simulation(bot, client)
+
+  // Placed, standing on real ground, and asked for nothing. Mineflayer's own plugin armed a
+  // 50 ms interval from the login it saw and there is no way to stop it, so what is being
+  // measured is that the interval *does* nothing: no step, and no packet saying where a step
+  // left the body.
+  const still = measured()
+  await H.settled(H.WATCHED_MS)
+  assert.deepEqual(measured(), still, 'a body with no request must be neither stepped nor reported')
+
+  // A request refused before anything was searched for takes nothing, so it leaves the body
+  // exactly as still - which is the case a gate opened at the top of `move` would fail.
+  const beyond = [STANDING[0] + MOVE_REACH_BLOCKS + 1, STANDING[1], STANDING[2]]
+  const refused = await movement.moveTo({
+    destination: beyond, tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  assert.equal(refused.outcome, 'outOfRange')
+  await H.settled(H.WATCHED_MS)
+  assert.deepEqual(measured(), still, 'a refused request must simulate nothing')
+
+  // Accepted: now both halves run, because a body that is not simulated cannot walk and a
+  // server that is not told cannot know where it went.
+  const walking = movement.moveTo({
+    destination: [12, 64, 12], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  await H.settled(150)
+  const moving = measured()
+  assert.ok(moving.ticks > still.ticks, 'an accepted request must be simulated')
+  assert.ok(moving.reports > still.reports, 'and must report where the body is')
+
+  // An arrival, and both halves stop with it.
+  assert.equal((await H.promptly(walking, 'the walk')).outcome, 'arrived')
+  const arrived = measured()
+  await H.settled(H.WATCHED_MS)
+  assert.deepEqual(measured(), arrived, 'an arrival must stop the simulation')
+
+  // A cancellation, which is the same ending reached from the other side.
+  const halting = movement.moveTo({
+    destination: [4, 64, 4], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  await H.settled(150)
+  assert.ok(measured().ticks > arrived.ticks, 'the second request must be simulated too')
+  assert.equal(movement.halt(), true)
+  assert.equal((await H.promptly(halting, 'the cancelled walk')).outcome, 'cancelled')
+  const cancelled = measured()
+  await H.settled(H.WATCHED_MS)
+  assert.deepEqual(measured(), cancelled, 'a halt must stop the simulation')
+
+  // And a deadline, which is the one ending nothing outside the request asked for.
+  const timing = movement.moveTo({
+    destination: [12, 64, 4], tolerance: 0, timeoutMs: 120, sprint: false
+  })
+  assert.equal((await H.promptly(timing, 'the timed-out walk')).outcome, 'timedOut')
+  const expired = measured()
+  await H.settled(H.WATCHED_MS)
+  assert.deepEqual(measured(), expired, 'a deadline must stop the simulation')
+})
+
 test('every search a body runs is run under this body own six settings', async () => {
   const { bot, movement } = await placed()
   // The plugin's defaults, which are what these would be if nothing applied a policy. Read
@@ -549,4 +628,113 @@ test('the three movement operations answer over a real control connection', asyn
   assert.equal((await peer.answer(H.request('halt', 'hB'))).stopped, false)
 
   peer.stop()
+})
+
+/**
+ * A destination far enough off that a route to it cannot finish while a case is watching.
+ *
+ * Load-bearing rather than arbitrary: both cases below prove that a *close* stopped a route,
+ * and a route that had time to arrive on its own would prove exactly the same thing without
+ * anything having stopped it. Across the chunk, so the walk is seconds rather than one, and
+ * both cases check the body did not reach it as well as that the route ended.
+ */
+const FAR = Object.freeze([1, 64, 1])
+
+/** How close to [FAR] counts as having arrived there, in blocks. */
+const ARRIVED_WITHIN = 2
+
+/**
+ * A body process in the world at [STANDING], on real ground, with a handshaken controller.
+ *
+ * The two cases below are about what a *connection* owns, so they need the control channel and
+ * the wire rather than the wrapper alone.
+ */
+async function driven () {
+  const { body, bot, client, port } = await H.embodied()
+  openBody = body
+  H.spawned(client)
+  client.emit('position', H.positionPacket({
+    x: STANDING[0], y: STANDING[1], z: STANDING[2], yaw: 0, pitch: 0, teleportId: 1
+  }))
+  H.ground(bot, {})
+  await H.settled(200)
+  return { bot, client, peer: await H.handshaken(port) }
+}
+
+/** Where the body is standing right now, as the three numbers a report carries. */
+function standing (bot) {
+  return [bot.entity.position.x, bot.entity.position.y, bot.entity.position.z]
+}
+
+/**
+ * Asserts the route ended without the body having reached [FAR], and stayed ended.
+ *
+ * The window is short on purpose: a route left running would still be walking, and a case that
+ * waited for it would watch it arrive and then agree that nothing was moving.
+ */
+async function droppedShortOfFar (bot, measured, why) {
+  await H.eventually(() => { assert.equal(bot.pathfinder.isMoving(), false) }, 1_000)
+  assert.ok(
+    blocksApart(standing(bot), FAR) > ARRIVED_WITHIN,
+    `${why}: the body reached ${FAR} instead of being stopped at ${standing(bot)}`
+  )
+  const stopped = measured()
+  await H.settled(H.WATCHED_MS)
+  assert.deepEqual(measured(), stopped, `${why}: the simulation must stop with the route`)
+}
+
+test('a lost connection stops the movement it asked for and the simulation with it', async () => {
+  const { bot, client, peer } = await driven()
+  const measured = simulation(bot, client)
+  const still = measured()
+
+  peer.send(H.request('moveTo', 'm1', {
+    destination: FAR, tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }))
+  await H.settled(150)
+  assert.ok(measured().ticks > still.ticks, 'the accepted walk should be simulated')
+  assert.equal(bot.pathfinder.isMoving(), true)
+
+  // The answer to that request would have gone out on this socket and now cannot, so the
+  // route is dropped with the connection - and the simulation with the route.
+  peer.stop()
+  await droppedShortOfFar(bot, measured, 'a lost connection')
+})
+
+test('a halt pipelined before its replacement leaves the replacement owned by its connection', async () => {
+  const { bot, client, peer } = await driven()
+  const measured = simulation(bot, client)
+
+  peer.send(H.request('moveTo', 'm1', {
+    destination: [12, 64, 12], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }))
+  await H.settled(150)
+  assert.equal(bot.pathfinder.isMoving(), true)
+
+  // The documented way to replace a movement, sent the way a controller would send it: one
+  // write, so both frames arrive in one `data` event and the first request's own settling runs
+  // only *after* the replacement has been accepted and taken the path over.
+  peer.pipeline([
+    H.request('halt', 'hA'),
+    H.request('moveTo', 'm2', {
+      destination: FAR, tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+    })
+  ])
+  assert.equal((await H.promptly(peer.read(), 'the halt')).op, 'halt')
+  const cancelled = await H.promptly(peer.read(), 'the cancelled walk')
+  assert.equal(cancelled.requestId, 'm1')
+  assert.equal(cancelled.outcome, 'cancelled')
+
+  // The replacement is still walking, and still being simulated: the first request's settling
+  // may take back neither the path nor the gate, because neither is its own any more.
+  const replaced = measured()
+  await H.settled(150)
+  assert.equal(bot.pathfinder.isMoving(), true, 'the replacement should own the path')
+  assert.ok(measured().ticks > replaced.ticks, 'the replacement should still be simulated')
+
+  // And the connection that asked for it still owns it, which is the whole of the regression:
+  // keyed on the session rather than on the request, the first walk's settling cleared the
+  // replacement's ownership and this close stopped nothing at all.
+  peer.stop()
+  await droppedShortOfFar(bot, measured, 'a lost connection after a pipelined replacement')
 })

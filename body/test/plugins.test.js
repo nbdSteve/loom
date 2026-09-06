@@ -18,15 +18,20 @@
  * library it has to satisfy. Every case below drives it through the real loader and
  * the real registry rather than through a fake of its own.
  *
- * **The policy is `physics` loaded and nothing above it, and the cases say both halves.**
- * A body that can be asked to walk needs that plugin, because a player's movement in
- * Minecraft is client-simulated; so the packets it sends are a *client reporting its own
- * position*, which every Minecraft client does, and they are what the two claims below
- * are drawn between. Before the server has placed the body the plugin has nothing to
- * report and this process is silent; after it, the plugin reports where the body is and
- * nothing sets a control, because a control is only ever set from an accepted request.
- * The deciding half of the library - digging, placing, crafting, chatting, sleeping - is
- * still absent, and that is what `nothing decides for the body` states.
+ * **The policy is that nothing runs of its own accord, and `physics` is where that is won
+ * or lost.** A body that can be asked to walk needs that plugin, because a player's
+ * movement in Minecraft is client-simulated - and left resident it steps, falls and writes
+ * the client's own position roughly once a second with nothing asking it to. So it is not
+ * in this process's reporting table at all: `src/movement.js` loads it and scopes both
+ * halves of it to one accepted request. What the cases below prove is the *absence* that
+ * follows - a placed body, on the ground, with no request in flight, writes nothing but the
+ * `teleport_confirm` the protocol demands, sets no control, and is never stepped - while
+ * the one thing the plugin must still do unscoped goes on working: the clientbound
+ * `position` handler is what moves `bot.entity.position` off the origin and records the
+ * facing a meal is sent with. `movement.test.js` is where the other side of the scope is
+ * proven, by counting simulated ticks and position packets across every way a request can
+ * end. The deciding half of the library - digging, placing, crafting, chatting, sleeping -
+ * is still absent, and that is what `nothing decides for the body` states.
  */
 
 const assert = require('node:assert/strict')
@@ -201,18 +206,25 @@ test('a body the server has not placed writes nothing at all', async () => {
   assert.deepEqual(client.writes, [])
 })
 
-test('a placed body reports its own position and sets no control', async () => {
+test('a placed body with no request is not simulated, says nothing and sets no control', async () => {
   const { bot, client } = await loadedBot()
   spawned(client)
+  let ticks = 0
+  bot.on('physicsTick', () => { ticks += 1 })
   client.emit('position', positionPacket({ ...FEET, yaw: 0, pitch: 0, teleportId: 1 }))
   ground(bot, { level: GROUND_LEVEL })
   await settled(WATCHED_MS)
-  // Position reports and nothing else. A client that simulates its own movement has to
-  // say where it ended up, exactly as a vanilla client does, and this is the whole set of
-  // packets that says it - so an autonomous *action* would show up here as a name that is
-  // not one of these four rather than have to be guessed at.
-  const REPORTS = ['position', 'position_look', 'look', 'flying', 'teleport_confirm']
-  assert.deepEqual(client.writes.filter((write) => !REPORTS.includes(write.name)), [])
+  // The whole of the no-autonomous-action property, over several seconds' worth of the
+  // plugin's own 50 ms interval. The protocol's own reply to the teleport is the only thing
+  // written: every packet that would say where the body's *simulation* left it is scoped to
+  // a request, and there is none.
+  assert.deepEqual(
+    client.writes.map((write) => write.name),
+    ['teleport_confirm']
+  )
+  // Not stepped either, which is the other half of the scope: `physicsTick` is emitted only
+  // while the simulation is enabled, and enabling it is a request's to do.
+  assert.equal(ticks, 0, `the body was simulated ${ticks} times unasked`)
   // And the body did not move: a control is set from an accepted request and from nowhere
   // else, so with no request in flight every one of them is still off.
   for (const control of [
@@ -220,6 +232,8 @@ test('a placed body reports its own position and sets no control', async () => {
   ]) {
     assert.equal(bot.getControlState(control), false, control)
   }
+  // The reading half of the plugin is unscoped and has to be: this is the position every
+  // perception is taken at, and it is exactly where the server said it was.
   assert.deepEqual(
     { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z },
     { x: FEET.x, y: FEET.y, z: FEET.z }
@@ -303,11 +317,13 @@ test('the server own position is recorded and the teleport confirmed', async () 
     client.writes.filter((write) => write.name === 'teleport_confirm'),
     [{ name: 'teleport_confirm', parameters: { teleportId: 4 } }]
   )
-  // Then the client says where the server just put it. That is the acknowledgement a
-  // vanilla client sends and the only other packet this arrival produces.
+  // And it is the only thing written. The plugin would follow it with a `position_look`
+  // saying where it now is, which is a report of the body's own simulation and so is a
+  // request's to make: with none in flight it is dropped at the client seam, which is the
+  // state this process was in before it could walk at all.
   assert.deepEqual(
     client.writes.map((write) => write.name),
-    ['teleport_confirm', 'position_look']
+    ['teleport_confirm']
   )
 })
 
@@ -331,11 +347,12 @@ test('a relative position update is a step and not a place', async () => {
   // radians; the absolute pitch replaces the one held.
   assert.ok(Math.abs(conversions.toNotchianYaw(bot.entity.yaw) - 100) < FACING_TOLERANCE_DEGREES)
   assert.ok(Math.abs(conversions.toNotchianPitch(bot.entity.pitch) - 5) < FACING_TOLERANCE_DEGREES)
-  // One confirmation per teleport, each followed by the client's own account of where it
-  // now is. Both halves are `physics`'s and neither is doubled.
+  // One confirmation per teleport and nothing else, which is what the case above records:
+  // the confirmation is the protocol's own reply and is never doubled, and the client's
+  // account of where its simulation left it is a request's to write.
   assert.deepEqual(
     client.writes.map((write) => write.name),
-    ['teleport_confirm', 'position_look', 'teleport_confirm', 'position_look']
+    ['teleport_confirm', 'teleport_confirm']
   )
 })
 
@@ -374,9 +391,9 @@ test('facing follows the server so a meal does not turn the body', async () => {
   // meal, in the one place it is meant only to consume an item.
   bot.activateItem()
   await settled()
-  // Filtered rather than counted, because `physics` reports the body's own position on its
-  // own interval and a count would make this case depend on how the two happened to line
-  // up. One use is the claim; how many times the client said where it was standing is not.
+  // Filtered rather than counted, because what this case is about is the one use and the
+  // rotation on it rather than the rest of the traffic - the same shape of assertion it
+  // needed while the position report was unscoped.
   const used = client.writes.filter((write) => write.name === 'use_item')
   assert.equal(used.length, 1)
   const [{ name, parameters }] = used

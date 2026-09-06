@@ -26,11 +26,13 @@
  *   leave out is Loom's own.** See `INTERNAL_REPORTING_PLUGINS` and
  *   `body/src/gamestate.js`: Mineflayer's default is to load all of them, which puts an
  *   automatic respawn and a shelf of action plugins inside a process whose purpose is to
- *   make no choices. What is loaded is what turns the server's own packets into readable
- *   state - the world, the entities, the clock, the vitals and the inventory - plus the
- *   client-side simulation a walk is impossible without, and `respawn: false` on top of
- *   that keeps the decision to come back to life out of the one loaded plugin able to
- *   make it.
+ *   make no choices. What this table loads is what turns the server's own packets into
+ *   readable state - the world, the entities, the clock, the vitals and the inventory -
+ *   and nothing else; `respawn: false` on top of that keeps the decision to come back to
+ *   life out of the one loaded plugin able to make it. The client-side simulation a walk
+ *   is impossible without is deliberately *not* here, because a resident one steps, falls
+ *   and writes the body's own position of nobody's asking: it is loaded by
+ *   `body/src/movement.js`, which scopes it to one accepted request.
  * - **The dependency tree's own debug logging is switched off before it is loaded.**
  *   See `silenceDependencyDebug`: `debug` decides whether a logger writes at the
  *   moment it is created, which is `require` time, so an inherited `DEBUG` has to be
@@ -207,25 +209,29 @@ const QUIT_REASON = 'disconnect.quitting'
  *  - `inventory` is the window state behind `bot.inventory`, and the two operations an
  *    explicit meal is made of, `bot.equip` and `bot.consume`.
  *  - `simple_inventory` is what `inventory`'s own `equip` is defined in.
- *  - `physics` is the client-side simulation, and it is the one plugin here that is not
- *    only a reader. A player's movement in Minecraft is *client*-simulated: there is no
- *    "server, please walk me there" packet, so a body that can be asked to walk has to
- *    step, fall, collide and report its own position, and `physics` is where all of that
- *    is - `physicsTick`, `bot.physics`, `setControlState`, `look`, and the clientbound
- *    `position` handler that both records where the server put the body and writes the
- *    `teleport_confirm` the protocol demands. Simulating is the client's role rather
- *    than a decision, and nothing is simulated or written until the server has
- *    teleported the body once: `shouldUsePhysics` starts false and only that handler
- *    turns it on.
  *
  * Everything left out is a choice this process must not make. `kick` performs an
  * automatic respawn; `game` writes the vanilla client's respawn on a `win_game`
  * game-state change; and the rest are action plugins (dig, place, craft, chat, villager
  * trading, creative mode) that exist to do things in the world.
  *
- * The line is drawn per *plugin* and not per method, and three of the plugins above bring
- * actions with them that nothing here wants: `entities` defines `bot.attack`, `bot.mount`
- * and `bot.useOn` beside the entity index, `simple_inventory` defines `bot.toss` and
+ * **`physics` is left out of this table on purpose, and it may not come back into it.** It
+ * is the one of the library's own plugins that is not a reader at all: it steps, falls,
+ * collides and writes the client's own position roughly once a second, of nobody's asking,
+ * which is the autonomy this process exists without. It is nonetheless the only way a body
+ * can walk, because a player's movement in Minecraft is *client*-simulated and there is no
+ * "server, please walk me there" packet - so it is loaded by `body/src/movement.js`, which
+ * holds its simulation and its position reporting shut unless one accepted `moveTo` or
+ * `flee` owns the path. That file's header is the authority on the whole of that scope,
+ * including the one part of the plugin's lifetime the library will not let anything stop.
+ * Its *reading* half is unscoped and has to be: the clientbound `position` handler is what
+ * moves `bot.entity.position` off the origin and what records the facing a meal is sent
+ * with, so every perception and every meal depends on it whether or not anything is
+ * walking. See `body/src/gamestate.js` for why that handler is the plugin's alone.
+ *
+ * The line is drawn per *plugin* and not per method, and three plugins bring actions with
+ * them that nothing here wants: `entities` defines `bot.attack`, `bot.mount` and
+ * `bot.useOn` beside the entity index, `simple_inventory` defines `bot.toss` and
  * `bot.tossStack` beside the `equip` a meal needs, and `physics` defines `bot.elytraFly`
  * beside the simulation a walk needs. They cannot be left behind - the index, `equip` and
  * the simulation are exactly what a `sense`, an `eat` and a `moveTo` are read and carried
@@ -240,23 +246,22 @@ const QUIT_REASON = 'disconnect.quitting'
  * reporting half of `game` with none of the deciding half - and which that file, not this
  * one, states the reasons for.
  *
- * Three loaded plugins write a packet unasked, and none of the three is a choice about
- * the world. `blocks` answers a chunk batch with `chunk_batch_received`, which is how the
- * server is told what rate to send terrain at; without it a body is sent one batch and no
- * more. `inventory` answers a window's `state_id` when it acknowledges a click, which is
- * only reached by a click this process makes on purpose. And `physics` sends the client's
- * own position at least once a second for as long as the body is alive, which is what
- * every Minecraft client does and what the server needs to know where the body is - it
- * reports where the simulation left the body rather than asking to be somewhere else. All
- * three are in the same category as the `keep_alive` minecraft-protocol's own client
- * answers below any plugin (`minecraft-protocol/src/client/keepalive.js`).
+ * Two loaded plugins write a packet unasked, and neither is a choice about the world.
+ * `blocks` answers a chunk batch with `chunk_batch_received`, which is how the server is
+ * told what rate to send terrain at; without it a body is sent one batch and no more. And
+ * `inventory` answers a window's `state_id` when it acknowledges a click, which is only
+ * reached by a click this process makes on purpose. Both are in the same category as the
+ * `keep_alive` minecraft-protocol's own client answers below any plugin
+ * (`minecraft-protocol/src/client/keepalive.js`). The third such packet is `physics`'s
+ * `teleport_confirm`, which is the same kind of thing for the same reason - an unconfirmed
+ * teleport leaves the server ignoring the client - and is the one packet that plugin
+ * writes with no request in flight.
  */
 const INTERNAL_REPORTING_PLUGINS = Object.freeze([
   'blocks',
   'entities',
   'health',
   'inventory',
-  'physics',
   'simple_inventory',
   'time'
 ])
@@ -383,7 +388,7 @@ function checkedConfiguration ({ agentId, username, minecraft, control }) {
  * The Mineflayer options this process runs a body with, and the only ones it runs
  * it with.
  *
- * Five of them are decisions rather than settings. `auth: 'offline'` is why no
+ * Six of them are decisions rather than settings. `auth: 'offline'` is why no
  * credential is embedded anywhere in this package: the only server this process
  * will connect to is a loopback one in offline mode. `loadInternalPlugins: false`
  * with `plugins` naming `INTERNAL_REPORTING_PLUGINS` and `followWorldState` is the
@@ -392,6 +397,13 @@ function checkedConfiguration ({ agentId, username, minecraft, control }) {
  * printing a raw transport error, which is unbounded text that has carried a local
  * path before now; this process reports the bounded `failed` state instead, which is
  * the whole of what a controller needs.
+ *
+ * `physicsEnabled: false` is the sixth, and it is the *starting* state of a setting
+ * `body/src/movement.js` owns from then on: the simulation is a request's, so a body with
+ * none in flight simulates nothing. It is stated here rather than there because the plugin
+ * reads it once, at injection, from the options the loader was given - so a value written
+ * afterwards is a value the injection overwrites. `movement.js`'s header is the authority
+ * on what the setting is half of.
  *
  * `plugins` is one map of both kinds, which is how Mineflayer's loader takes them: a
  * `true` names an internal plugin to keep, and a function is a plugin of the
@@ -408,6 +420,7 @@ function botOptionsFor ({ username, minecraft }) {
     respawn: false,
     hideErrors: true,
     loadInternalPlugins: false,
+    physicsEnabled: false,
     plugins
   }
   // Only when asked for: Mineflayer negotiates the version itself otherwise, and an
@@ -478,11 +491,23 @@ function createBody (options) {
   // most one accepted movement. Undefined until then, so a movement request that arrives
   // before the body is `ready` is refused by the state check rather than by its absence.
   let movement
-  // Which control connection the movement in flight belongs to, and undefined when none is.
-  // The wrapper owns *whether* a movement is running, which is what refuses a takeover; this
-  // is only who to stop it for, so a connection closing takes down its own route and never a
-  // peer's. Written where the request is accepted rather than inside the wrapper, because a
-  // connection is a fact about this file's control channel and not about walking.
+  // The token of the movement in flight, naming the control connection that asked for it, and
+  // undefined when none is. The wrapper owns *whether* a movement is running, which is what
+  // refuses a takeover; this is only who to stop it for, so a connection closing takes down its
+  // own route and never a peer's. Written where the request is accepted rather than inside the
+  // wrapper, because a connection is a fact about this file's control channel and not about
+  // walking.
+  //
+  // A **token per run** rather than the session alone, because the clear is asynchronous and
+  // the set is not. A controller replacing a movement sends `halt` and its next request in one
+  // write, so both frames arrive in one `data` event: the halt settles movement one
+  // synchronously, the replacement is accepted and takes this over in the same run of the
+  // loop, and only afterwards does movement one's own `finally` get to run. Keyed on the
+  // session, that `finally` cleared the *replacement's* ownership - after which the socket
+  // closing stopped nothing, and the body walked a route no controller was waiting for while
+  // holding the wrapper's one movement slot against every later request. Keyed on the token it
+  // finds an owner that is not its own and leaves it alone. The same token is what
+  // `movement.js` keys the path and the simulation gate on, so all three are one identity.
   let movementOwner
   const sockets = new Set()
   const server = net.createServer({ allowHalfOpen: false }, (socket) => accept(socket))
@@ -578,11 +603,14 @@ function createBody (options) {
     silenceDependencyDebug(environment)
     const launch = createBot ?? require('mineflayer').createBot
     bot = launch(botOptionsFor(configuration))
-    // Loaded here rather than through `botOptionsFor`'s plugin table, because the pathfinder
-    // is a third-party plugin and that table is the list of the client library's *own*
-    // plugins - the one place the report-against-act rule is stated. `installMovement` only
-    // registers it and builds the wrapper; nothing is configured until a request arrives, for
-    // the reason `movement.js` gives about `bot.pathfinder` not existing yet.
+    // The two plugins a walk needs are loaded here rather than through `botOptionsFor`'s
+    // plugin table, which is the list of the client library's plugins that merely *report* -
+    // the one place the report-against-act rule is stated. One of them is third-party and the
+    // other is the client-side simulation, which is not a reporter and must not be resident;
+    // `movement.js` owns both and scopes the simulation to one accepted request.
+    // `installMovement` only registers them and builds the wrapper; nothing is configured
+    // until a request arrives, for the reason `movement.js` gives about `bot.pathfinder` not
+    // existing yet.
     movement = installMovement(bot)
     follow(bot)
   }
@@ -737,7 +765,7 @@ function createBody (options) {
       // next connection, and be refused `notReady` for a request nothing is still driving.
       // Owning at most one movement is what makes this sound: there is no other connection's
       // route to stop by mistake.
-      if (movementOwner === session) movement?.halt()
+      if (movementOwner?.session === session) movement?.halt()
     })
     if (sockets.size >= MAX_CONTROL_CONNECTIONS) {
       refuse(socket, session, { code: 'tooManyRequests', close: true })
@@ -1096,8 +1124,13 @@ function createBody (options) {
    * that means to replace a movement sends `halt` and then its next request, so the
    * replacement is two decisions on the wire rather than one silent one.
    *
-   * The wrapper's `undefined` covers both that refusal and a body whose own position the
-   * client library cannot state, and `notReady` is the truthful answer to either: ask again.
+   * The wrapper's `undefined` covers that refusal, a body whose own position the client
+   * library cannot state, and a call into the pathfinder that threw - and `notReady` is the
+   * truthful answer to all three: ask again. The last of those is why the wrapper guards every
+   * call it makes into that library: this runs inside a socket `data` listener, where an
+   * exception is not a refused request but the end of the process, and one movement request
+   * must not cost an agent its life. Nothing of the failure reaches the controller or a log,
+   * because a refusal carries a code from the wire's own closed set and nothing else.
    *
    * A flight's threat is resolved out of this connection's own sense answers, the way a
    * meal's slot is, so a sense id another peer used is `senseForgotten` rather than an
@@ -1108,28 +1141,34 @@ function createBody (options) {
     if (state !== 'ready' || movement === undefined) {
       return refuse(socket, session, { code: 'notReady', requestId })
     }
+    // This run's own identity, minted before the wrapper is asked so that the path, the
+    // simulation gate and this file's record of the asking connection are all keyed on one
+    // token. See `movementOwner` for the replacement that made a session alone the wrong key.
+    const owner = { session }
     const walking = request.op === 'moveTo'
       ? movement.moveTo({
         destination: request.destination,
         tolerance: request.tolerance,
         timeoutMs: request.timeoutMs,
-        sprint: request.sprint
+        sprint: request.sprint,
+        owner
       })
       : movement.flee({
         offered: offered.recall(session, request.senseId)?.entityIds,
         entity: request.entity,
         distance: request.distance,
         timeoutMs: request.timeoutMs,
-        sprint: request.sprint
+        sprint: request.sprint,
+        owner
       })
     if (walking === undefined) {
       return refuse(socket, session, { code: 'notReady', requestId })
     }
-    movementOwner = session
+    movementOwner = owner
     // Nothing awaits this here, for the reason `eat` gives: the answer goes on the socket
     // rather than to a caller, so its own residual failure is caught rather than left to
     // become an unhandled rejection.
-    settleMovement(socket, session, request, requestId, walking).catch(() => {})
+    settleMovement(socket, session, request, requestId, walking, owner).catch(() => {})
     return true
   }
 
@@ -1158,8 +1197,12 @@ function createBody (options) {
    *
    * Nothing is logged when this throws, for the reason `settleMeal` gives: the only thing
    * there would be to log is unbounded text from below this process.
+   *
+   * The ownership is given back only if it is still this run's, because this `finally` runs a
+   * microtask after the request ended and a replacement may already have taken the path over by
+   * then. `movementOwner` carries the whole of why.
    */
-  async function settleMovement (socket, session, request, requestId, walking) {
+  async function settleMovement (socket, session, request, requestId, walking, owner) {
     try {
       const report = await walking
       if (report !== undefined) {
@@ -1171,7 +1214,7 @@ function createBody (options) {
     } catch {
       // Answered as `notReady` below, like any other movement this body cannot state.
     } finally {
-      movementOwner = undefined
+      if (movementOwner === owner) movementOwner = undefined
     }
     return refuse(socket, session, { code: 'notReady', requestId })
   }

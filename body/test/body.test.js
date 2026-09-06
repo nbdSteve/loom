@@ -16,6 +16,7 @@ const assert = require('node:assert/strict')
 const net = require('node:net')
 const { test } = require('node:test')
 
+const physics = require('mineflayer/lib/plugins/physics')
 const { pathfinder } = require('mineflayer-pathfinder')
 
 const {
@@ -70,30 +71,35 @@ test('only the reporting plugins are loaded and the rest is Loom own', async () 
     // automatic respawn and every action plugin inside a process whose purpose is to
     // make no choices.
     assert.equal(created.loadInternalPlugins, false)
-    // Every plugin kept turns packets the server sends of its own accord into state a
-    // reader can ask about, and `physics` is kept because a player's movement in
-    // Minecraft is client-simulated: the step a walk is made of is that plugin's, and
-    // the packets it writes are a client reporting its own position. What replaces
-    // `game` is a plugin of Loom's own, because that one writes `client_command` back
-    // at the server on a `win_game` packet - the automatic respawn by another route.
-    // `plugins.test.js` proves all of it against the real loader rather than against
-    // this option map.
+    // Every plugin in this table turns packets the server sends of its own accord into
+    // state a reader can ask about, and nothing in it acts. `physics` is deliberately
+    // absent: it steps, falls and writes the body's own position of nobody's asking, so a
+    // resident one would be autonomy, and `movement.js` loads it under a request scope
+    // instead. What replaces `game` is a plugin of Loom's own, because that one writes
+    // `client_command` back at the server on a `win_game` packet - the automatic respawn
+    // by another route. `plugins.test.js` proves all of it against the real loader rather
+    // than against this option map.
     assert.deepEqual(Object.keys(created.plugins).sort(), [
-      'blocks', 'entities', 'health', 'inventory', 'loomWorldState', 'physics',
+      'blocks', 'entities', 'health', 'inventory', 'loomWorldState',
       'simple_inventory', 'time'
     ])
     for (const name of INTERNAL_REPORTING_PLUGINS) assert.equal(created.plugins[name], true)
+    assert.equal(created.plugins.physics, undefined)
     assert.equal(created.plugins.loomWorldState, followWorldState)
+    // The simulation starts off, because it is a request's rather than the process's. The
+    // plugin reads this once at injection, so it is the starting state and not a hint.
+    assert.equal(created.physicsEnabled, false)
     // The whole option set, so a plugin or a policy added by omission fails here.
     assert.deepEqual(Object.keys(created).sort(), [
-      'auth', 'hideErrors', 'host', 'loadInternalPlugins', 'plugins', 'port',
-      'respawn', 'username'
+      'auth', 'hideErrors', 'host', 'loadInternalPlugins', 'physicsEnabled', 'plugins',
+      'port', 'respawn', 'username'
     ])
-    // The pathfinder is the one plugin from outside the client library, and it arrives
-    // through `loadPlugin` rather than through the table above - which is the seam that
-    // keeps that table the statement about the library's *own* plugins it is written as.
-    // Exactly one, so a second third-party plugin cannot be added silently.
-    assert.deepEqual(bot.loaded, [pathfinder])
+    // The two plugins a walk needs arrive through `loadPlugin` rather than through the
+    // table above - which is the seam that keeps that table the statement about the
+    // library's *reporting* plugins it is written as - and in the order they are needed
+    // in, since the pathfinder drives what the simulation defines. Exactly two, so a
+    // third plugin cannot be added silently.
+    assert.deepEqual(bot.loaded, [physics, pathfinder])
   } finally {
     await body.stop()
   }

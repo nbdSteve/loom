@@ -37,6 +37,7 @@ const mineflayer = require('mineflayer')
 const { Vec3 } = require('vec3')
 
 const { botOptionsFor, createBody } = require('../src/body')
+const { installMovement } = require('../src/movement')
 
 const AGENT = 'loom.test.body'
 const OTHER_AGENT = 'loom.test.other'
@@ -290,11 +291,19 @@ function disconnected () {
 }
 
 /**
- * A real bot, loaded with this process's own options, with its plugins injected.
+ * A real bot, loaded with this process's own options and its own movement seam, with every
+ * plugin injected.
  *
  * Mineflayer injects on its own `inject_allowed`, one turn of the event loop after
  * `createBot` returns, so a test that asserted immediately would be asserting about
  * a bot with no plugins - which passes every one of these tests for the wrong reason.
+ *
+ * The movement seam is installed here because the process installs it the moment the client
+ * exists, and it is where two of the three plugins a body runs come from: a bot without it is
+ * missing the client-side simulation *and* the gate that scopes it, so a claim about what an
+ * unasked body writes would be a claim about a bot this process never builds.
+ * [installMovement] is idempotent, so a suite that installs it again for the wrapper's own
+ * sake - `movement.test.js` does - gets this one back rather than a second owner of one path.
  *
  * The bot is registered for teardown here; see [disconnected] for why that is not
  * optional.
@@ -306,6 +315,7 @@ async function realBot () {
     client,
     version: VERSION
   })
+  installMovement(bot)
   openBots.add(bot)
   bot.once('end', () => openBots.delete(bot))
   const events = []
