@@ -154,6 +154,18 @@ const SEARCH_BUDGET_MS = 4000
  * tick to the physics the body's own position depends on, at the cost of spreading a hard
  * search over more ticks - which [SEARCH_BUDGET_MS] is what bounds. The library's own
  * default of 40 is most of a tick.
+ *
+ * **The cost of spreading a search is worse than slower, and it is the library's own bug
+ * rather than a bound of Loom's.** Exceeding this slice makes the library answer `partial` and
+ * resume on the next tick, and the resume is not the search it interrupted: `postProcessPath`
+ * rewrites the very `Move` nodes the A* context still holds in its open heap, so a resumed
+ * search can lose the goal it was one pop away from and exhaust its own graph instead. That
+ * arrives here as `noPath` - reported as `noRoute` - for ground the body has meanwhile walked
+ * most of the way across. It is left at twenty because the alternative is a search that can
+ * hold a whole tick away from the simulation the body's own position depends on, and because
+ * nothing in a bounded scene of Loom's comes near the slice: the searches an in-world proof
+ * measured expand a handful of nodes in single-figure milliseconds. What must not depend on it
+ * is a *test*, which is why [createMovement] takes both clocks as arguments.
  */
 const SEARCH_SLICE_MS = 20
 
@@ -350,10 +362,13 @@ function applyMovementPolicy (movements, { sprint }) {
  * default reaches into the inventory and equips something, which is a decision about the
  * body's hands that no request asked for. It is unreachable while `canDig` is false and is
  * stated anyway, for the reason the unread costs are.
+ *
+ * The two clocks arrive as arguments rather than being read here, because they are the only two
+ * of the six that a *caller* has any business owning - see [createMovement].
  */
-function applyPathfinderPolicy (finder) {
-  finder.thinkTimeout = SEARCH_BUDGET_MS
-  finder.tickTimeout = SEARCH_SLICE_MS
+function applyPathfinderPolicy (finder, { budgetMs, sliceMs }) {
+  finder.thinkTimeout = budgetMs
+  finder.tickTimeout = sliceMs
   finder.searchRadius = SEARCH_RADIUS_BLOCKS
   finder.enablePathShortcut = false
   finder.LOSWhenPlacingBlocks = true
@@ -367,8 +382,27 @@ function applyPathfinderPolicy (finder) {
  * measurement is only proven by being driven. `simulation` is injected because the gate needs
  * a client to write through and this wrapper does not: [installMovement] is where the real one
  * is built, and a wrapper handed none scopes nothing.
+ *
+ * **`budgetMs` and `sliceMs` are injected because they are the two numbers in this file that
+ * race the host rather than bounding the work.** Both are wall clocks the library reads with
+ * `performance.now()`, while the search they bound advances only on physics ticks - so on a
+ * loaded machine a search that expands four nodes in three milliseconds can still exceed
+ * [SEARCH_SLICE_MS] mid-expansion, and the library then answers `partial` and *resumes on the
+ * next tick*. That resume is not equivalent to the search it interrupted: `postProcessPath`
+ * rewrites the very `Move` nodes the A* context still holds, so a resumed search can walk the
+ * best-effort route it already found and then exhaust its own graph, which arrives here as
+ * `noPath` for ground the body was standing on the far side of. Production wants the slice,
+ * because a search is a cost to a process that is also simulating a body; a suite that has to
+ * answer the same thing on every host cannot afford it, and `movement.test.js` therefore hands
+ * one search its whole budget in one slice. The defaults are the policy and are what every
+ * body Loom starts runs under.
  */
-function createMovement (bot, { now = () => performance.now(), simulation = inertSimulation() } = {}) {
+function createMovement (bot, {
+  now = () => performance.now(),
+  simulation = inertSimulation(),
+  budgetMs = SEARCH_BUDGET_MS,
+  sliceMs = SEARCH_SLICE_MS
+} = {}) {
   /**
    * The request that owns the path, or undefined when the body is not moving.
    *
@@ -452,7 +486,7 @@ function createMovement (bot, { now = () => performance.now(), simulation = iner
     const state = { travelled: 0, last: from, stalls: 0, seen, settled: false }
     let movements
     try {
-      applyPathfinderPolicy(finder)
+      applyPathfinderPolicy(finder, { budgetMs, sliceMs })
       movements = applyMovementPolicy(new Movements(bot), { sprint })
     } catch {
       return undefined

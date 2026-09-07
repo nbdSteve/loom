@@ -147,7 +147,8 @@ data class NamedDestination(val position: List<Double>, val tolerance: Int)
  * Built by the two [movementClaimOf] factories rather than by hand, so a walk's destination is
  * read out of the request that named it, in one place, by name: assembled at a call site, one
  * request's destination could be carried in beside another's report and the cross-check would
- * answer about a journey nothing ever asked for.
+ * answer about a journey nothing ever asked for. The `moveTo` factory refuses that pairing
+ * outright, which is what makes the sentence above a rule rather than a hope.
  *
  * @param outcome how the request ended. Every [MoveOutcome] is terminal, and
  *   [MoveOutcome.ARRIVED] is the one that says something the destination can settle.
@@ -165,18 +166,31 @@ data class MovementClaim(
     val destination: NamedDestination?,
 )
 
-/** The claim a `moveTo` request and its own report make together. */
+/**
+ * The claim a `moveTo` request and its own report make together.
+ *
+ * The two frames must be the *same round trip*, and that is a `require` rather than a note:
+ * both carry the `requestId` the controller correlated them by, so the pairing is checkable
+ * here and nowhere else. Paired wrongly, the claim would carry one walk's destination beside
+ * another's arrival, and the cross-check would then report a body that did not arrive - or
+ * silently agree that it did - about a journey nothing ever asked for. The first caller is the
+ * one that would get it wrong, since nothing in Loom submits a movement claim yet.
+ */
 fun movementClaimOf(
     request: BodyRequest.MoveTo,
     report: BodyResponse.MoveReport,
-): MovementClaim =
-    MovementClaim(
+): MovementClaim {
+    require(request.requestId == report.requestId) {
+        "a movement claim must pair one request with its own report"
+    }
+    return MovementClaim(
         outcome = report.outcome,
         from = report.from,
         position = report.position,
         travelled = report.travelled,
         destination = NamedDestination(request.destination, request.tolerance),
     )
+}
 
 /**
  * The claim a `flee` report makes.

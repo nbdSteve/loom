@@ -84,6 +84,39 @@ const STANDING = Object.freeze([8.5, 64, 8.5])
 /** A deadline no case here means to reach, but which bounds the suite if a route hangs. */
 const AMPLE_MS = 8000
 
+/**
+ * The search clocks this suite owns, and the reason it has to own them.
+ *
+ * Both of the library's search clocks are read with `performance.now()` while the search they
+ * bound advances only on physics ticks, so what they measure is the *host* and not the work: on
+ * a loaded machine a search that expands four nodes in three milliseconds is cut off mid-way by
+ * [SEARCH_SLICE_MS] and resumed on the next tick, and a resumed search is not the search it
+ * interrupted - `postProcessPath` rewrites the `Move` nodes the A* context still holds, so it
+ * can lose the goal it was one pop from and exhaust its graph instead. That answered `noRoute`
+ * for open ground about one run in nine here, and every real-route case in this file was
+ * exposed to it.
+ *
+ * Handing one search its whole budget in one slice removes the race rather than widening it:
+ * with no slice to exceed there is no resume, so a search either finds its goal or exhausts its
+ * graph inside one call, and which of those it does depends on the ground alone. `Infinity` and
+ * not a bigger number, because any number at all would be another wager on this host being
+ * fast enough. What still bounds a case is what the case itself states - the `timeoutMs` it
+ * hands the request, and [H.promptly] around the await - both of which the suite owns.
+ *
+ * The production numbers are `movement.js`'s defaults and are what a real body runs under;
+ * `every search a body runs is run under this body own six settings` is where they are pinned,
+ * and it is the one case here that deliberately does not take this.
+ */
+const UNSLICED_SEARCH = Object.freeze({ budgetMs: Infinity, sliceMs: Infinity })
+
+/**
+ * The production search clocks, for the one case whose subject is those numbers.
+ *
+ * Empty on purpose: naming neither clock is how a caller asks for `movement.js`'s own defaults,
+ * so this asks for exactly what a real body runs under rather than restating it here.
+ */
+const POLICY_SEARCH = Object.freeze({})
+
 /** The body process the wire case starts, so a failing assertion still gives it up. */
 let openBody
 
@@ -118,12 +151,15 @@ function liveTimers () {
 /**
  * A real bot standing on real ground at [STANDING], with the movement wrapper installed.
  *
- * `overrides` goes to [H.ground], so a case shapes the world it needs - a wall to route
- * round, a rise to step up - and everything outside that one chunk column is unloaded, which
- * is what makes a destination out there genuinely unreachable rather than air.
+ * The rest of `overrides` goes to [H.ground], so a case shapes the world it needs - a wall to
+ * route round, a rise to step up - and everything outside that one chunk column is unloaded,
+ * which is what makes a destination out there genuinely unreachable rather than air.
+ *
+ * `search` defaults to [UNSLICED_SEARCH], which is what makes every route below answer the same
+ * thing on every host; its own note is the authority on why.
  */
-async function placed (overrides = {}) {
-  const { bot, client } = await H.realBot()
+async function placed ({ search = UNSLICED_SEARCH, ...overrides } = {}) {
+  const { bot, client } = await H.realBot(search)
   const movement = installMovement(bot)
   H.spawned(client)
   client.emit('position', H.positionPacket({
@@ -156,6 +192,139 @@ function drivable ({ x = 0, y = 64, z = 0 } = {}) {
   }
   return bot
 }
+
+/**
+ * The simulation gate, counted rather than performed.
+ *
+ * The token check is the real gate's own, because that is half of what these cases are about: a
+ * release has to arrive with the token that took it, or a stale settle could shut a later
+ * request's simulation. Nothing here touches a client, which is exactly what the wrapper's
+ * default gate does not do either - see `movement.js`'s `inertSimulation`.
+ */
+function countedGate () {
+  const gate = {
+    taken: 0,
+    released: 0,
+    open: false,
+    holder: undefined,
+    take (token) {
+      gate.taken += 1
+      gate.open = true
+      gate.holder = token
+    },
+    release (token) {
+      if (gate.holder !== token) return
+      gate.released += 1
+      gate.open = false
+      gate.holder = undefined
+    }
+  }
+  return gate
+}
+
+/**
+ * A wrapper over a bot whose library surface fails where `how` says it should.
+ *
+ * The four guarded calls are reached at three different moments - the policy build before the
+ * promise exists, the two setters that hand the route over, and the `setGoal(null)` every ending
+ * goes through - so each `how` breaks exactly one of them and leaves the rest working. A
+ * throwing property setter and a throwing `blocksByName` are stand-ins for "the library threw",
+ * which is the whole of what the guards claim to survive; the registry override is layered over
+ * the shared one with `Object.create` rather than written into it, because every other case in
+ * this file reads the same registry.
+ */
+function failing (how) {
+  const bot = drivable()
+  const gate = countedGate()
+  if (how === 'policy') {
+    Object.defineProperty(bot.pathfinder, 'thinkTimeout', {
+      get () { return undefined },
+      set () { throw new Error('the library refused a setting') }
+    })
+  }
+  if (how === 'movements') {
+    bot.registry = Object.create(H.registry, {
+      blocksByName: { get () { throw new Error('the library refused its registry') } }
+    })
+  }
+  if (how === 'goal' || how === 'clear') {
+    const refuses = how === 'goal' ? (goal) => goal !== null : (goal) => goal === null
+    bot.pathfinder.setGoal = function (goal) {
+      if (refuses(goal)) throw new Error('the library refused a goal')
+      this.goals.push(goal)
+    }
+  }
+  return { bot, gate, movement: createMovement(bot, { simulation: gate }) }
+}
+
+/** Every route event, counted, so a guard can be shown to have left none behind. */
+function routeListeners (bot) {
+  return ROUTE_EVENTS.map((event) => bot.listenerCount(event))
+}
+
+test('a library that throws while a request is being set up refuses the request and keeps nothing', async () => {
+  // Three moments, three different amounts of teardown owed, one answer. `undefined` is what
+  // `body.js` turns into `notReady`, and it is the only thing a controller may be told: no byte
+  // of the exception, the frame or the host may reach it or a log.
+  for (const how of ['policy', 'movements', 'goal']) {
+    const { bot, gate, movement } = failing(how)
+    const before = { timers: liveTimers(), listeners: routeListeners(bot) }
+
+    const refused = await movement.moveTo({
+      destination: [8, 64, 0], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+    })
+
+    assert.equal(refused, undefined, `${how}: the request must be refused rather than answered`)
+    // The gate: closed, and released with the token that took it rather than at all costs.
+    assert.equal(gate.open, false, `${how}: the simulation must not be left running`)
+    assert.equal(gate.released, gate.taken, `${how}: every take owes a release`)
+    // The deadline: a request that never started must not settle twenty seconds later.
+    assert.equal(liveTimers(), before.timers, `${how}: the deadline must be disarmed`)
+    assert.deepEqual(routeListeners(bot), before.listeners, `${how}: no listener may be left`)
+    // The route: nothing left on the library. A `goal` failure is the one that had to clear
+    // something, and its recorder answers null for exactly that, so the clear is visible.
+    assert.deepEqual(
+      bot.pathfinder.goals.filter((goal) => goal !== null),
+      [],
+      `${how}: no goal may be left on the library`
+    )
+    if (how === 'goal') {
+      assert.deepEqual(bot.pathfinder.goals, [null], 'a goal the library took must be cleared')
+    }
+    // And the slot is free, which is the difference between a refused request and a body that
+    // can never be asked to walk again: the wrapper's own answer to "is anything running" is
+    // no, so the next `moveTo` is served rather than refused as a takeover.
+    assert.equal(movement.halt(), false, `${how}: the movement slot must be free`)
+  }
+})
+
+test('a library that throws while a request is ending still answers it and gives the gate back', async () => {
+  const { bot, gate, movement } = failing('clear')
+  const before = { timers: liveTimers(), listeners: routeListeners(bot) }
+
+  const walking = movement.moveTo({
+    destination: [8, 64, 0], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  })
+  assert.notEqual(walking, undefined, 'the request was accepted, so it owns the path')
+  assert.equal(gate.open, true, 'an accepted request holds the gate')
+  assert.equal(movement.halt(), true)
+
+  // The ending is where the throw lands, and the two things after it must not be skipped: a
+  // request nothing answers leaves a controller holding an id for ever, and a gate nothing gives
+  // back leaves the body simulating with nothing owning it.
+  const report = await H.promptly(walking, 'the cancelled walk')
+  assert.equal(report.outcome, 'cancelled')
+  assert.equal(gate.open, false, 'the gate must be given back even when the teardown threw')
+  assert.equal(gate.released, 1)
+  assert.equal(liveTimers(), before.timers, 'the deadline must be disarmed')
+  assert.deepEqual(routeListeners(bot), before.listeners, 'no listener may be left')
+  // And the slot is free again, so one throwing teardown does not end the body's walking life.
+  const second = movement.moveTo({
+    destination: [4, 64, 0], tolerance: 0, timeoutMs: 60, sprint: false
+  })
+  assert.notEqual(second, undefined, 'the movement slot must be free for the next request')
+  await H.promptly(second, 'the second walk')
+})
 
 test('a walk over open ground arrives, and says where the body went', async () => {
   const { movement } = await placed()
@@ -454,7 +623,10 @@ test('the simulation runs while a request owns the path and at no other time', a
 })
 
 test('every search a body runs is run under this body own six settings', async () => {
-  const { bot, movement } = await placed()
+  // The one case that asks for the production clocks, because they are its subject: every
+  // other route here is driven with [UNSLICED_SEARCH] instead. Nothing about this case reads
+  // the walk's outcome, which is why it can afford them.
+  const { bot, movement } = await placed({ search: POLICY_SEARCH })
   // The plugin's defaults, which are what these would be if nothing applied a policy. Read
   // first so the assertions below are a change rather than a coincidence.
   assert.notEqual(bot.pathfinder.thinkTimeout, SEARCH_BUDGET_MS)
@@ -563,7 +735,7 @@ test('a movement deadline fits inside the idle window its answer travels through
 })
 
 test('the three movement operations answer over a real control connection', async () => {
-  const { body, bot, client, port } = await H.embodied()
+  const { body, bot, client, port } = await H.embodied({ movement: UNSLICED_SEARCH })
   openBody = body
   H.spawned(client)
   // The clock is part of what a sense answer must state, so a body with no reported time
@@ -650,7 +822,7 @@ const ARRIVED_WITHIN = 2
  * the wire rather than the wrapper alone.
  */
 async function driven () {
-  const { body, bot, client, port } = await H.embodied()
+  const { body, bot, client, port } = await H.embodied({ movement: UNSLICED_SEARCH })
   openBody = body
   H.spawned(client)
   client.emit('position', H.positionPacket({
@@ -682,6 +854,36 @@ async function droppedShortOfFar (bot, measured, why) {
   await H.settled(H.WATCHED_MS)
   assert.deepEqual(measured(), stopped, `${why}: the simulation must stop with the route`)
 }
+
+test('a movement the wrapper will not take is refused on the wire as notReady', async () => {
+  // The other end of the guards above: whatever the wrapper answers `undefined` for - a body
+  // not in the world, a takeover, a library that threw - reaches the controller as this one
+  // code from the wire's closed set and nothing else. Driven with no `spawned`, so the body is
+  // still `connecting` and the refusal is the one a controller is told to ask again after.
+  const { body, port } = await H.embodied()
+  openBody = body
+  const peer = await H.handshaken(port)
+
+  for (const asked of [
+    H.request('moveTo', 'm1', {
+      destination: [1, 64, 1], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+    }),
+    H.request('flee', 'f1', { senseId: 's1', entity: 0, distance: 8, timeoutMs: AMPLE_MS, sprint: false })
+  ]) {
+    const refused = await H.promptly(peer.answer(asked), `the refused ${asked.op}`)
+
+    assert.equal(refused.error, 'notReady', asked.op)
+    // Nothing of the reason travels: the frame carries the code, the agent and the id it echoes,
+    // and there is no field a message, a path or a host could arrive in.
+    assert.deepEqual(
+      Object.keys(refused).sort(),
+      ['agentId', 'error', 'protocol', 'requestId'],
+      asked.op
+    )
+  }
+
+  peer.stop()
+})
 
 test('a lost connection stops the movement it asked for and the simulation with it', async () => {
   const { bot, client, peer } = await driven()

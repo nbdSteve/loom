@@ -305,17 +305,22 @@ function disconnected () {
  * [installMovement] is idempotent, so a suite that installs it again for the wrapper's own
  * sake - `movement.test.js` does - gets this one back rather than a second owner of one path.
  *
+ * `movement` is whatever wrapper options this bot's suite needs, and it is *only* settable
+ * here: the wrapper is one per bot, and the process builds its own from the same call, so a
+ * suite that asked for options after the fact would be handed the one already built. What a
+ * suite actually needs it for is the two search clocks - see `movement.test.js`'s own note.
+ *
  * The bot is registered for teardown here; see [disconnected] for why that is not
  * optional.
  */
-async function realBot () {
+async function realBot (movement = {}) {
   const client = fakeClient()
   const bot = mineflayer.createBot({
     ...botOptionsFor({ username: USERNAME, minecraft: { host: '127.0.0.1', port: 25565 } }),
     client,
     version: VERSION
   })
-  installMovement(bot)
+  installMovement(bot, movement)
   openBots.add(bot)
   bot.once('end', () => openBots.delete(bot))
   const events = []
@@ -335,9 +340,13 @@ const loadedBot = realBot
  * The bot is built first, because its packets are what put it in the world, and the
  * body is started around it: `createBody` subscribes to `login` and `spawn` on the bot
  * it is handed, so the subscriptions are in place before `spawned` is called.
+ *
+ * `movement` is taken out rather than passed on, because it belongs to [realBot] and the rest
+ * of `overrides` belongs to `createBody`: the process builds its wrapper from the same
+ * idempotent call this one does, so options given here are the ones the body will run under.
  */
-async function embodied (overrides = {}) {
-  const { bot, client, events } = await realBot()
+async function embodied ({ movement, ...overrides } = {}) {
+  const { bot, client, events } = await realBot(movement)
   const started = await startedBody({ bot, ...overrides })
   return { ...started, client, events }
 }

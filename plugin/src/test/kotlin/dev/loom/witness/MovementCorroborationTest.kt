@@ -91,6 +91,41 @@ class MovementCorroborationTest {
 
     private fun disputes() = under.log.of(BodyEvent.WITNESS_DISPUTED)
 
+    /** The `moveTo` frame a controller sends, correlated by `asked`. */
+    private fun asking(
+        asked: String,
+        named: NamedDestination,
+    ): BodyRequest.MoveTo =
+        BodyRequest.MoveTo(
+            protocol = BODY_CONTROL_PROTOCOL_VERSION,
+            requestId = asked,
+            agentId = AGENT,
+            destination = named.position,
+            tolerance = named.tolerance,
+            timeoutMs = 8_000,
+            sprint = false,
+        )
+
+    /** The `moveTo` frame the body answers with, correlated by `answered`. */
+    private fun answering(
+        answered: String,
+        outcome: MoveOutcome,
+        from: List<Double>,
+        position: List<Double>,
+        travelled: Double,
+    ): BodyResponse.MoveReport =
+        BodyResponse.MoveReport(
+            protocol = BODY_CONTROL_PROTOCOL_VERSION,
+            requestId = answered,
+            agentId = AGENT,
+            state = LifecycleState.READY,
+            outcome = outcome,
+            from = from,
+            position = position,
+            travelled = travelled,
+            elapsedMs = 1_286,
+        )
+
     /** One walk claim, built the way the runtime will build it: from the request and its report. */
     private fun walk(
         outcome: MoveOutcome = MoveOutcome.ARRIVED,
@@ -100,26 +135,8 @@ class MovementCorroborationTest {
         named: NamedDestination = NamedDestination(NAMED, 0),
     ): MovementClaim =
         movementClaimOf(
-            BodyRequest.MoveTo(
-                protocol = BODY_CONTROL_PROTOCOL_VERSION,
-                requestId = "m1",
-                agentId = AGENT,
-                destination = named.position,
-                tolerance = named.tolerance,
-                timeoutMs = 8_000,
-                sprint = false,
-            ),
-            BodyResponse.MoveReport(
-                protocol = BODY_CONTROL_PROTOCOL_VERSION,
-                requestId = "m1",
-                agentId = AGENT,
-                state = LifecycleState.READY,
-                outcome = outcome,
-                from = from,
-                position = position,
-                travelled = travelled,
-                elapsedMs = 1_286,
-            ),
+            asking("m1", named),
+            answering("m1", outcome, from, position, travelled),
         )
 
     /** One flight claim, which names no destination however the flight itself ended. */
@@ -145,6 +162,33 @@ class MovementCorroborationTest {
                 separationGained = separationGained,
             ),
         )
+
+    // The factory exists so that a walk's destination is read out of the request that named it,
+    // and that is only true if the two frames are the same round trip. Paired wrongly they build
+    // a claim whose destination belongs to one walk and whose arrival belongs to another, and the
+    // cross-check then answers - either way round, disputing or agreeing - about a journey nothing
+    // asked for. Refused at the factory, the first caller cannot get it wrong quietly.
+    @Test
+    fun aClaimMustPairOneRequestWithItsOwnReport() {
+        val named = NamedDestination(NAMED, 0)
+        val crossed =
+            assertFailsWith<IllegalArgumentException> {
+                movementClaimOf(
+                    asking("m1", named),
+                    answering("m2", MoveOutcome.ARRIVED, START, ARRIVAL, WALKED),
+                )
+            }
+        assertContains(crossed.message ?: "", "its own report")
+
+        // And a pair the controller did correlate is unaffected, whatever it correlated them by,
+        // which is what stops this reading as a ban on building a claim at all.
+        val paired =
+            movementClaimOf(
+                asking("m7", named),
+                answering("m7", MoveOutcome.ARRIVED, START, ARRIVAL, WALKED),
+            )
+        assertEquals(MovementCorroboration.Agreed, crossCheck(paired))
+    }
 
     // A record per cross-check that found nothing would bury the ones that did, in the one log
     // whose whole purpose is counting them.

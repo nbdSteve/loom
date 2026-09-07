@@ -345,13 +345,18 @@ and `test/movement.test.js` proves it by counting simulated ticks and written pa
 every way a request can end, rather than by reading the source.
 The consequence is deliberate: a body the server left in mid-air stays there until a request
 owns it. Falling is simulation, and simulation is a request's.
-**One plugin that decides nothing is installed, and the line is drawn per plugin rather
-than per method.**
+
+**Neither plugin loaded beside the reporting table decides anything, and the line is drawn per
+plugin rather than per method.**
+There are two of them and the plugin section below names both; what matters here is that
+neither chooses.
 `mineflayer-pathfinder` *searches* - it answers "is there a way from here to the block you
 named, and what is it" - and a search is arithmetic over the chunks the body already has,
 not a decision about where to go.
-Every field of it that would decide something is turned off, and a route is only ever run
-for a destination a frame named.
+`physics` *simulates*, which is the client's own role rather than a choice, and it runs only
+while a request owns the path, which the timer paragraph above is the authority on.
+Every field of the pathfinder that would decide something is turned off, and a route is only
+ever run for a destination a frame named.
 Auto-eat, PVP, collectblock and tool are still excluded, because each of them picks its own
 target - what to eat, whom to hit, what to break, which tool to hold - and every one of
 those choices is the mind's.
