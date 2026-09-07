@@ -21,8 +21,19 @@ creature it was shown, told to stop whichever of those it is doing, and told to 
 altogether - and a contract two runtimes already agree on before either of them speaks it
 in anger.
 
-The wire is **eight operations at protocol generation 1**, and the split between them is
+The wire is **eight operations at protocol generation 2**, and the split between them is
 the split this whole package is built on.
+The generation is 2 rather than 1 because `MoveOutcome` gained `searchOverBudget`, and that is
+the one growth this wire does not allow inside a generation.
+An *operation* set may grow: a controller only ever asks for operations it has, and one a peer
+does not have is refused by name.
+A set the *body* answers from may not, because widening it hands a controller that agreed this
+generation a frame it cannot read, for a request it made in good faith and without having asked
+for anything new.
+Refusing that frame is fail-closed rather than a misreading, but a broken round trip a peer
+cannot anticipate is exactly what agreeing a generation is for.
+So adding `moveTo`, `flee` and `halt` left the generation at 1 and adding one outcome moved it,
+and `contract/body-control.schema.json`'s own `ControlOperation` description is the authority.
 `handshake`, `status` and `shutdown` are the process's own lifecycle.
 `sense` is one bounded reading of a player's scene and vitals, `eat` is one explicit meal,
 `moveTo` is one explicit walk to a place the controller named, `flee` is one explicit
@@ -31,12 +42,6 @@ is running.
 None of those five decides anything: a body senses because it was asked to, eats because a
 mind named one slot, walks because a mind named one destination and runs because a mind
 named one creature, and it does nothing at all in between.
-
-The **generation is still 1** with three more operations on it, and that is the contract's
-own rule rather than a liberty taken here: an operation a peer does not have is refused
-with `unknownOperation`, so adding one only widens what is accepted, while a generation
-moves when an existing field's spelling or meaning changes.
-`contract/body-control.schema.json` states it at `Operation`, which is the authority.
 
 ## Build and test
 
@@ -116,21 +121,21 @@ Drive it over the control channel, on one connection, since a handshake is per
 connection and each `requestId` may be used once:
 
 ```sh
-{ printf '{"op":"handshake","protocol":1,"requestId":"h1","agentId":"loom.demo.body"}\n'
+{ printf '{"op":"handshake","protocol":2,"requestId":"h1","agentId":"loom.demo.body"}\n'
   sleep 1
-  printf '{"op":"status","protocol":1,"requestId":"s1","agentId":"loom.demo.body"}\n'
+  printf '{"op":"status","protocol":2,"requestId":"s1","agentId":"loom.demo.body"}\n'
   sleep 1
-  printf '{"op":"sense","protocol":1,"requestId":"n1","agentId":"loom.demo.body","radius":24,"limit":16}\n'
+  printf '{"op":"sense","protocol":2,"requestId":"n1","agentId":"loom.demo.body","radius":24,"limit":16}\n'
   sleep 1
-  printf '{"op":"eat","protocol":1,"requestId":"e1","agentId":"loom.demo.body","senseId":"n1","slot":36}\n'
+  printf '{"op":"eat","protocol":2,"requestId":"e1","agentId":"loom.demo.body","senseId":"n1","slot":36}\n'
   sleep 1
-  printf '{"op":"flee","protocol":1,"requestId":"f1","agentId":"loom.demo.body","senseId":"n1","entity":0,"distance":16,"timeoutMs":10000,"sprint":true}\n'
+  printf '{"op":"flee","protocol":2,"requestId":"f1","agentId":"loom.demo.body","senseId":"n1","entity":0,"distance":16,"timeoutMs":10000,"sprint":true}\n'
   sleep 12
-  printf '{"op":"moveTo","protocol":1,"requestId":"m1","agentId":"loom.demo.body","destination":[12,64,12],"tolerance":0,"timeoutMs":10000,"sprint":false}\n'
+  printf '{"op":"moveTo","protocol":2,"requestId":"m1","agentId":"loom.demo.body","destination":[12,64,12],"tolerance":0,"timeoutMs":10000,"sprint":false}\n'
   sleep 1
-  printf '{"op":"halt","protocol":1,"requestId":"z1","agentId":"loom.demo.body"}\n'
+  printf '{"op":"halt","protocol":2,"requestId":"z1","agentId":"loom.demo.body"}\n'
   sleep 1
-  printf '{"op":"shutdown","protocol":1,"requestId":"x1","agentId":"loom.demo.body"}\n'
+  printf '{"op":"shutdown","protocol":2,"requestId":"x1","agentId":"loom.demo.body"}\n'
   sleep 1
 } | nc 127.0.0.1 25585
 ```
@@ -163,10 +168,16 @@ A `moveTo` names a destination in world coordinates, how far short of it still c
 arriving, how long the request may take, and whether it may sprint.
 A `flee` names a creature rather than a place: the `senseId` of the answer that showed it,
 and that creature's own index in the answer's `entities` list.
-Both are answered with one of ten closed outcomes rather than with an error, for the reason
-`eat` is - `arrived`, the five bounds `outOfRange`, `noRoute`, `stalled`, `overTravelled`
-and `timedOut`, the cancellation `cancelled`, and the three facts about a named threat that
-only a flight can reach: `senseForgotten`, `threatUnnamed` and `threatGone`.
+Both are answered with one of eleven closed outcomes rather than with an error, for the reason
+`eat` is - `arrived`, the six bounds `outOfRange`, `noRoute`, `searchOverBudget`, `stalled`,
+`overTravelled` and `timedOut`, the cancellation `cancelled`, and the three facts about a named
+threat that only a flight can reach: `senseForgotten`, `threatUnnamed` and `threatGone`.
+`noRoute` and `searchOverBudget` are the pair worth reading twice, because they were one
+outcome and should never have been: `noRoute` is the *ground's* answer, and
+`searchOverBudget` is the *body's* - its own search budget stopped a search that had not
+finished, so nothing at all is known about the ground.
+Told the first where the second is true, a controller reads a closed world where the truth is a
+busy process, and for a `flee` that reads as nowhere to run.
 Every one of them states where the body started, where it ended, how far it walked and how
 long it took, so a request that ended on a bound reports the ground it did cover rather
 than nothing at all.
@@ -243,6 +254,9 @@ And a `noRoute` on the chunk-boundary case is not necessarily a fault - a client
 about a chunk it has not been sent yet - so give the body a moment after the teleport and read
 a `sense` answer first, which is also how the position the destinations are relative to is
 confirmed.
+A `searchOverBudget` on any of them is a different thing again and is not a fault of the ground
+at all: the body's own search budget stopped a search that had not finished, so ask again rather
+than reading it as a closed world.
 
 Two more shapes are worth running once, though neither is required.
 A `flee` naming a creature a `sense` answer showed proves `separation` and `separationGained`
@@ -605,12 +619,31 @@ matters because `overTravelled` and `timedOut` are separate outcomes on purpose.
 `MAX_STALL_RETRIES` (2) counts the library's own futility abandonments, which are what a
 wedged body produces, and two is the smallest number that still lets a mob in a doorway be
 walked around.
-`SEARCH_BUDGET_MS` (4000) is the whole search across as many ticks as it takes, and
-`SEARCH_SLICE_MS` (20) is what it may spend inside one 50 ms tick - the library's own default
-is 40, which is most of a tick, and the physics the body's own position depends on runs in
-the rest of it.
+**There is no per-call slice, and that is the load-bearing half of the search policy.**
+The library slices a search by wall clock and resumes the remainder on the next physics tick,
+and a resumed search is not the search it interrupted: it re-runs `postProcessPath` on each
+slice, which rewrites the very nodes the A star context still holds in its open heap, so the
+resumed search can lose the goal it was one step from and exhaust itself instead.
+That arrived as `noRoute` for ground the body had walked most of the way across, about one run
+in nine on a loaded machine, and for a `flee` it is an agent told there is nowhere to run.
+So `NO_SEARCH_SLICE` is unbounded and one search runs to its end inside one call, which makes a
+resume unreachable by construction rather than unlikely.
+`SEARCH_BUDGET_MS` (516) is what pays for that, and it is a **control-plane latency figure**
+rather than a search-generosity one: it is how long this process may stop reading its control
+channel, stop simulating its body and stop answering every other connection it holds.
+It is measured rather than chosen, at the bounds this package already enforces - a walk to the
+far edge of the reach visits 32 nodes in 12 to 30 ms, a flight at the full retreat distance
+visits 301 and is the worst search that can succeed at 112 to 172 ms, and an unreachable
+destination at the full reach exhausts 6105 nodes in 2.7 to 3.0 s.
+Three times the worst succeeding search is the smallest budget those measurements support, and
+`src/movement.js` states them beside the constant.
+Reaching it is `searchOverBudget` and never `noRoute`, and a heavily loaded host can reach it on
+a search that would have succeeded - which is a fact a controller is told rather than one it is
+lied to about.
 Both are body-side ceilings rather than fields of the request, because a search is a cost to
 *this process* and a controller able to raise it could stall the process from outside.
+`test/movement.test.js` measures the worst single search and asserts it against the budget, so a
+change that makes a search slower fails there rather than in world as a quiet control channel.
 `MAX_DROP_BLOCKS` (3) is below vanilla's own fall-damage threshold, so a body never hurts
 itself walking a route Loom asked for; the library's default of four is exactly the height
 that starts to hurt.
@@ -619,7 +652,7 @@ which is no limit at all - and it is the one bound here that is **weak for a fli
 not be read as a hard one**, because the library derives its ceiling from the start node's
 heuristic and a flee's inverted goal can make that ceiling zero or less, which disables the
 radius entirely.
-The budget and the slice are the two that hold unconditionally.
+The budget is the one that holds unconditionally.
 The wire carries two more of its own, in `src/protocol.js` rather than here:
 `MAX_MOVE_TOLERANCE` (16), half the retreat distance, and `MAX_MOVE_DEADLINE_MS` (20 000),
 which is below `CONTROL_IDLE_MS` so an answer is never cut off by the socket's own timer.
@@ -635,13 +668,18 @@ released and the control states cleared.
 Loom's own listeners are removed first, so the teardown's events are never observed, and what
 is left is no listener, no goal, no timer and no control: `test/movement.test.js` proves that
 by counting live timers and live listeners rather than by reading this file or that one.
-The body then decelerates under physics rather than stopping dead, which is vanilla behaviour
-and not a live movement control.
+`monitorMovement` is then never called again either, because the same ending shuts the
+simulation gate and the plugin stops emitting `physicsTick` - so the body **stops dead and
+freezes where it was** rather than decelerating.
+That is the request scope working as designed rather than a control left running: the next
+accepted request is what starts the body falling or walking again, which an in-world run
+confirmed by finding a body hovering at the height a flight left it.
 
 **`undefined` out of the movement functions always means *ask again*.**
-It has three causes and they share that meaning honestly: a movement already owns the path,
-the library has not injected the pathfinder yet, or the body cannot state a bounded position
-at all - which is a body that has died or disconnected.
+It has four causes and they share that meaning honestly: a movement already owns the path,
+the library has not injected the pathfinder yet, the body cannot state a bounded position
+at all - which is a body that has died or disconnected - or a call into the library threw,
+which is a request nothing was searched for and nothing was left running by.
 None of the four readings a report carries may be invented, so a body that cannot measure
 where it is refuses the answer rather than defaulting one, which is the rule `sensing.js`
 states and both `eating.js` and this inherit.
@@ -1016,8 +1054,8 @@ unreadable by the other, on a wire whose whole purpose is that the two agree.
 file-level `UseSerializers` so that every number on this wire inherits it and a numeric
 field added later cannot forget it. Encoding is untouched, which is what keeps the valid
 fixtures round-tripping byte-for-byte - and is also why a zero-fraction frame **cannot**
-be a valid fixture, for the reason a duplicate member cannot be one: `{"protocol":1.0}`
-re-encodes to `{"protocol":1}`, so it would fail the round-trip sweep. The parity is
+be a valid fixture, for the reason a duplicate member cannot be one: a zero-fraction spelling
+of the generation re-encodes to the plain one, so it would fail the round-trip sweep. The parity is
 therefore pinned in code on both sides, and the JVM suite asserts the *schema's* verdict
 on the same bytes so the two readings are proven equal rather than asserted to be. A
 *fractional* value has no such problem and is an ordinary shared case,

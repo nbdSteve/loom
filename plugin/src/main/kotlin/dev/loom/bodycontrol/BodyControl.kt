@@ -221,14 +221,19 @@ enum class EatOutcome {
 /**
  * Every way a movement can end, as one closed set shared by a walk and a flight.
  *
- * One arrival, five bounds and one cancellation, then three facts about a named threat that
+ * One arrival, six bounds and one cancellation, then three facts about a named threat that
  * only a flight can reach. One set rather than two is what lets a run count arrivals and
  * bounds across both operations without translating between two vocabularies, and the schema
- * deliberately does not narrow it per variant either: a second enum listing seven of these
+ * deliberately does not narrow it per variant either: a second enum listing eight of these
  * would be a second thing to keep in step with this one.
  *
  * [NO_ROUTE] and [STALLED] are kept apart because they are opposite facts about the world:
  * the ground offered no way there at all, against a way that was found and then abandoned.
+ * [SEARCH_OVER_BUDGET] is neither, and it is the one value here that is a fact about the body
+ * process rather than about the world: the body's own search budget stopped a search that had
+ * not finished, so nothing at all is known about the ground. Folding it into [NO_ROUTE] told a
+ * controller the world was closed when the truth was that the body would not look any longer,
+ * and for a flight that reads as nowhere to run.
  * [OVER_TRAVELLED] and [TIMED_OUT] are likewise the distance bound and the duration bound,
  * which are reached for unrelated reasons - a body walking in circles spends distance
  * without spending much time, and a body stuck against a wall spends time without spending
@@ -257,6 +262,9 @@ enum class MoveOutcome {
 
     @SerialName("noRoute")
     NO_ROUTE,
+
+    @SerialName("searchOverBudget")
+    SEARCH_OVER_BUDGET,
 
     @SerialName("stalled")
     STALLED,

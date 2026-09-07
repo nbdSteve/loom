@@ -37,8 +37,14 @@
  *   for why the order is the whole of the guarantee.
  */
 
-/** The one protocol generation. A frame naming any other is refused, not interpreted. */
-const PROTOCOL_VERSION = 1
+/**
+ * The current protocol generation. A frame naming any other is refused, not interpreted.
+ *
+ * It moved from 1 to 2 when [MOVE_OUTCOMES] gained `searchOverBudget`, and the schema's
+ * `ControlOperation` description is the authority on why that moves a generation where adding
+ * three whole *operations* did not.
+ */
+const PROTOCOL_VERSION = 2
 
 /**
  * Longest frame this protocol will carry, in bytes.
@@ -477,18 +483,25 @@ const EAT_OUTCOMES = Object.freeze([
 /**
  * Every way a movement can end, as a closed set shared by a walk and a flight.
  *
- * One arrival, five bounds and one cancellation, then three facts about a named threat
+ * One arrival, six bounds and one cancellation, then three facts about a named threat
  * that only a flight can reach. `noRoute` is the ground's own answer and `stalled` is a
  * route that was found and then abandoned, which are opposite facts about the world;
  * `overTravelled` and `timedOut` are the distance bound and the duration bound, which
  * fail for unrelated reasons and so are never one outcome. `cancelled` is an outcome
  * rather than a refusal, because a halted movement did happen and its displacement is
  * worth reporting.
+ *
+ * `searchOverBudget` is the sixth bound and is kept apart from `noRoute` for the sharpest
+ * reason on this list: one is a fact about the world and the other is a fact about *this
+ * process*. The ground refusing a route and Loom refusing to look any longer are opposite
+ * things for a mind to do something about, and they were one outcome until a body reported
+ * ground it could have walked to as ground that refused it.
  */
 const MOVE_OUTCOMES = Object.freeze([
   'arrived',
   'outOfRange',
   'noRoute',
+  'searchOverBudget',
   'stalled',
   'overTravelled',
   'timedOut',

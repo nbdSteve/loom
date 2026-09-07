@@ -1,7 +1,7 @@
 'use strict'
 
 /**
- * The request scope around the route: one owner, four measurements, seven endings.
+ * The request scope around the route: one owner, four measurements, eight endings.
  *
  * The library's own behaviour is `libraries.test.js`'s subject - the pinned versions and the
  * permissive defaults the policy turns off. This file is about what `movement.js` adds that
@@ -41,7 +41,7 @@ const {
   MOVE_REACH_BLOCKS,
   SEARCH_BUDGET_MS,
   SEARCH_RADIUS_BLOCKS,
-  SEARCH_SLICE_MS,
+  NO_SEARCH_SLICE,
   blocksApart,
   createMovement,
   installMovement
@@ -84,38 +84,60 @@ const STANDING = Object.freeze([8.5, 64, 8.5])
 /** A deadline no case here means to reach, but which bounds the suite if a route hangs. */
 const AMPLE_MS = 8000
 
-/**
- * The search clocks this suite owns, and the reason it has to own them.
- *
- * Both of the library's search clocks are read with `performance.now()` while the search they
- * bound advances only on physics ticks, so what they measure is the *host* and not the work: on
- * a loaded machine a search that expands four nodes in three milliseconds is cut off mid-way by
- * [SEARCH_SLICE_MS] and resumed on the next tick, and a resumed search is not the search it
- * interrupted - `postProcessPath` rewrites the `Move` nodes the A* context still holds, so it
- * can lose the goal it was one pop from and exhaust its graph instead. That answered `noRoute`
- * for open ground about one run in nine here, and every real-route case in this file was
- * exposed to it.
- *
- * Handing one search its whole budget in one slice removes the race rather than widening it:
- * with no slice to exceed there is no resume, so a search either finds its goal or exhausts its
- * graph inside one call, and which of those it does depends on the ground alone. `Infinity` and
- * not a bigger number, because any number at all would be another wager on this host being
- * fast enough. What still bounds a case is what the case itself states - the `timeoutMs` it
- * hands the request, and [H.promptly] around the await - both of which the suite owns.
- *
- * The production numbers are `movement.js`'s defaults and are what a real body runs under;
- * `every search a body runs is run under this body own six settings` is where they are pinned,
- * and it is the one case here that deliberately does not take this.
- */
-const UNSLICED_SEARCH = Object.freeze({ budgetMs: Infinity, sliceMs: Infinity })
+/** How far the small platform reaches from the body, in blocks. See [platform]. */
+const PLATFORM_RADIUS = 2
+
+/** How many chunk columns each way the widest scene loads. See [openWorld]. */
+const WORLD_SPAN_CHUNKS = 2
 
 /**
- * The production search clocks, for the one case whose subject is those numbers.
+ * How far past its budget one search may run before the bound is broken, in milliseconds.
  *
- * Empty on purpose: naming neither clock is how a caller asks for `movement.js`'s own defaults,
- * so this asks for exactly what a real body runs under rather than restating it here.
+ * The library checks its clock once per node it pops, so a search overruns by whatever the
+ * expansion in progress costs *plus* whatever the operating system takes the process away for in
+ * the middle of it - and the second of those is not a number any suite can bound. Measured here
+ * at 0.1 to 8 ms on an idle host and up to 173 ms with sixteen busy processes on twelve cores
+ * beside two other suites, so the allowance is the budget itself: generous enough that the
+ * assertion is about Loom's bound rather than about how busy the machine is, and still a bound,
+ * because a search left to run to its own end costs several times the budget.
  */
-const POLICY_SEARCH = Object.freeze({})
+const STALL_ALLOWANCE_MS = SEARCH_BUDGET_MS
+
+/**
+ * How many nodes the stall scene's graph holds, exhausted end to end.
+ *
+ * Measured against the pinned library, and exact rather than approximate: the same scene and the
+ * same policy expand the same graph on every host, which is what makes it the one thing about a
+ * search that a loaded machine cannot change. A search the budget stopped must have visited fewer
+ * than these, or the case is measuring a graph that ran out rather than a bound that held.
+ */
+const EXHAUSTIVE_NODES = 2897
+
+/**
+ * How many nodes the worst search this body can be asked for *and succeed at* expands.
+ *
+ * A flight at the wire's own `MAX_RETREAT_DISTANCE`, measured at 301 nodes and 102 to 182 ms on
+ * the host [SEARCH_BUDGET_MS] was sized against - which is the number that budget has to pay for,
+ * so a change that expands more of them is a change that makes a body's worst legitimate request
+ * unaffordable. Asserted as an upper bound, because a busy host can only make a search stop
+ * *earlier*: the work is the deterministic half and the clock is not.
+ */
+const WORST_REACHABLE_NODES = 301
+
+/**
+ * Every search the library reported, as the status, the synchronous cost and the work.
+ *
+ * `path_update` is the only place the library states these, and `time` on it is exactly what one
+ * `compute()` call blocked the event loop for - so this is how the stall bound is measured
+ * without a stopwatch of the suite's own around an `await` that also waits for a physics tick.
+ */
+function searchesOf (bot) {
+  const seen = []
+  bot.on('path_update', (results) => {
+    seen.push({ status: results.status, ms: results.time, visited: results.visitedNodes })
+  })
+  return () => seen
+}
 
 /** The body process the wire case starts, so a failing assertion still gives it up. */
 let openBody
@@ -155,21 +177,70 @@ function liveTimers () {
  * route round, a rise to step up - and everything outside that one chunk column is unloaded,
  * which is what makes a destination out there genuinely unreachable rather than air.
  *
- * `search` defaults to [UNSLICED_SEARCH], which is what makes every route below answer the same
- * thing on every host; its own note is the authority on why.
+ * Every case here runs under exactly the search policy a real body runs under, and nothing in
+ * this file may buy determinism with a number production does not use: with no per-call slice
+ * there is no resumed search, so what a route answers depends on the ground rather than on how
+ * often this host schedules a physics tick. `movement.js`'s [NO_SEARCH_SLICE] is the authority.
  */
-async function placed ({ search = UNSLICED_SEARCH, ...overrides } = {}) {
-  const { bot, client } = await H.realBot(search)
+async function placed (overrides = {}) {
+  return placedIn((bot) => H.ground(bot, overrides))
+}
+
+/** The same body, in whatever world `buildWorld` puts under it. */
+async function placedIn (buildWorld) {
+  const { bot, client } = await H.realBot()
   const movement = installMovement(bot)
   H.spawned(client)
   client.emit('position', H.positionPacket({
     x: STANDING[0], y: STANDING[1], z: STANDING[2], yaw: 0, pitch: 0, teleportId: 1
   }))
-  H.ground(bot, overrides)
+  buildWorld(bot)
   // Long enough for the position to have been applied and the first physics ticks to have run,
   // so a walk starts from a body that is standing rather than one that is still arriving.
   await H.settled(200)
   return { bot, client, movement }
+}
+
+/**
+ * A stone floor `radius` blocks each way from the body, and nothing else in the column.
+ *
+ * For the one case whose subject is the *ground* refusing a route. A small platform makes that
+ * refusal cost a few dozen node expansions rather than the two hundred and fifty-six a whole
+ * chunk column costs, which is what keeps the case's answer a fact about the ground on a loaded
+ * host too: the search has to exhaust its graph inside [SEARCH_BUDGET_MS] or the honest answer
+ * becomes `searchOverBudget` instead. Bounded work rather than a bounded clock.
+ */
+function platform (bot, radius) {
+  const column = new H.Chunk(H.OVERWORLD)
+  const stone = H.registry.blocksByName.stone.defaultState
+  const [x, , z] = STANDING.map(Math.floor)
+  for (let dx = -radius; dx <= radius; dx += 1) {
+    for (let dz = -radius; dz <= radius; dz += 1) {
+      column.setBlockStateId(new Vec3(x + dx, 63, z + dz), stone)
+    }
+  }
+  bot.world.setColumn(0, 0, column)
+}
+
+/**
+ * Flat stone out to `span` chunk columns each way, which is the widest scene this file builds.
+ *
+ * Only the worst-case search needs it: a search's cost is the nodes it expands, and a body on a
+ * lone column cannot expand more than that column holds. This is what a body on a real server
+ * stands on, and it is the difference between a search that exhausts in a tenth of a second and
+ * one that would run for three.
+ */
+function openWorld (bot, span) {
+  const stone = H.registry.blocksByName.stone.defaultState
+  for (let cx = -span; cx <= span; cx += 1) {
+    for (let cz = -span; cz <= span; cz += 1) {
+      const column = new H.Chunk(H.OVERWORLD)
+      for (let x = 0; x < 16; x += 1) {
+        for (let z = 0; z < 16; z += 1) column.setBlockStateId(new Vec3(x, 63, z), stone)
+      }
+      bot.world.setColumn(cx, cz, column)
+    }
+  }
 }
 
 /**
@@ -388,17 +459,112 @@ test('a one-block rise is stepped up', async () => {
 })
 
 test('ground the body cannot reach is answered as no route', async () => {
-  const { movement } = await placed()
-  // Inside the reach but outside the one loaded chunk column, so the search genuinely has
-  // nowhere to put its last node rather than being refused by a bound of Loom's.
+  const { bot, movement } = await placedIn((placedBot) => platform(placedBot, PLATFORM_RADIUS))
+  const searches = searchesOf(bot)
+  // Inside the reach and off the end of the small platform the body is standing on, so the
+  // search genuinely has nowhere to put its last node rather than being refused by a bound of
+  // Loom's - and it exhausts its whole graph in a few dozen expansions, so which of the two
+  // answers this case gets is a fact about the ground on any host.
   const report = await H.promptly(movement.moveTo({
-    destination: [24, 64, 8], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+    destination: [STANDING[0] + PLATFORM_RADIUS + 4, 64, STANDING[2]],
+    tolerance: 0,
+    timeoutMs: AMPLE_MS,
+    sprint: false
   }), 'the refused walk')
   assert.equal(report.outcome, 'noRoute')
+  // And it is the ground that refused it: the library expanded every node it was allowed to and
+  // reported `noPath`, which is the only status this outcome may be settled on. Loom's own
+  // budget stopping a search is `searchOverBudget` and is the case below.
+  assert.deepEqual(searches().map((search) => search.status), ['noPath'])
   // Settled on the search's own verdict rather than waited out, which is what keeps it
   // distinct from a timeout: a route the ground refused is answered in well under the
   // deadline it was given.
   assert.ok(report.elapsedMs < AMPLE_MS / 2, `took ${report.elapsedMs}ms`)
+})
+
+test('a search Loom own budget stops says so, and stalls the process for no longer', async () => {
+  // The worst search this body can be asked for: a destination at the very edge of the reach
+  // that nothing reaches, over ground wide enough for the search to expand into. Left to run it
+  // exhausts six thousand nodes in about three seconds of *synchronous* work, which is three
+  // seconds this process would answer no connection and simulate no body - so the budget is a
+  // control-plane latency bound, and this case is where that bound is measured.
+  const { bot, movement } = await placedIn((placedBot) => openWorld(placedBot, WORLD_SPAN_CHUNKS))
+  const searches = searchesOf(bot)
+  const unreachable = [STANDING[0], 64 + MOVE_REACH_BLOCKS - 1, STANDING[2]]
+  assert.ok(blocksApart(STANDING, unreachable) < MOVE_REACH_BLOCKS, 'must be inside the reach')
+
+  const report = await H.promptly(movement.moveTo({
+    destination: unreachable, tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }), 'the over-budget walk')
+
+  // Loom's bound stopped it, so Loom says so. `noRoute` would be a claim about the world that
+  // this search never learned anything about, and for a flight it would read as nowhere to run.
+  assert.equal(report.outcome, 'searchOverBudget')
+  const [search, ...rest] = searches()
+  assert.deepEqual(rest, [], 'one search, one call: a resumed search must be unreachable')
+  // `timeout` and never `partial`: with no slice there is nothing for the library to resume, so
+  // the graph `postProcessPath` rewrites can never be searched again.
+  assert.equal(search.status, 'timeout')
+  // The stall itself, measured by the library's own clock over the one synchronous call. This is
+  // the number an operator would feel as a control connection going quiet, and a change that
+  // makes a search slower has to fail here rather than in world.
+  assert.ok(
+    search.ms < SEARCH_BUDGET_MS + STALL_ALLOWANCE_MS,
+    `one search blocked the process for ${Math.round(search.ms)}ms against a ${SEARCH_BUDGET_MS}ms budget`
+  )
+  assert.ok(search.ms >= SEARCH_BUDGET_MS, `the search only ran ${Math.round(search.ms)}ms`)
+  // And it really was the budget that stopped it rather than the graph running out, which is what
+  // makes the bound above a measurement of the *worst* case rather than of an easy one. This is
+  // the deterministic half: how many nodes fit inside the budget is a fact about the host, but how
+  // many the graph holds is a fact about the scene and the policy.
+  assert.ok(
+    search.visited < EXHAUSTIVE_NODES,
+    `the graph ran out at ${search.visited} of ${EXHAUSTIVE_NODES} nodes rather than the budget`
+  )
+})
+
+test('the worst search this body can succeed at stays inside the work its budget pays for', async () => {
+  // The other side of the bound above. A flight at the wire's own maximum retreat distance is the
+  // most expensive search a controller may legitimately ask for and still be answered `arrived`,
+  // so it is the number [SEARCH_BUDGET_MS] was sized against - and a change that widens the move
+  // set, the radius or the goal has to fail here rather than in world, where it arrives as a
+  // control connection going quiet or as a flight refused for a reason the ground never gave.
+  const { bot, client, movement } = await placedIn(
+    (placedBot) => openWorld(placedBot, WORLD_SPAN_CHUNKS)
+  )
+  const searches = searchesOf(bot)
+  // On top of the body, so the flight has the whole distance to gain: a threat further off is a
+  // cheaper search, and the worst case is the one this project treats as fatal.
+  H.spotted(client, { id: 51, what: 'zombie', x: STANDING[0], y: STANDING[1], z: STANDING[2] })
+  await H.settled(50)
+
+  // The search is what this case is about, not the walk: a flight that gains thirty-two blocks
+  // spends about eight seconds walking them, so it is halted the moment its search has answered.
+  const flying = movement.flee({
+    offered: [51], entity: 0, distance: MAX_RETREAT_DISTANCE, timeoutMs: AMPLE_MS, sprint: false
+  })
+  assert.notEqual(flying, undefined, 'the flight should have been accepted')
+  await H.eventually(() => { assert.equal(searches().length, 1, 'the search should have run') }, 4_000)
+
+  const [search, ...rest] = searches()
+  assert.deepEqual(rest, [], 'one search, one call')
+  assert.ok(
+    search.visited <= WORST_REACHABLE_NODES,
+    `the worst legitimate search now expands ${search.visited} nodes against ${WORST_REACHABLE_NODES}`
+  )
+  // Whichever of the two statuses the host produced, it is never `noPath`: this ground offers the
+  // flight everywhere to go, so the ground never refused anything. That is the relation worth
+  // pinning here, and it is the one a wall-clock budget cannot take away.
+  assert.notEqual(search.status, 'noPath', 'open ground cannot refuse a flight')
+  // The outcome itself is deliberately not asserted, and that is the honest limit of a wall-clock
+  // budget: this search costs a third of it on the host it was measured on, so a heavily loaded
+  // machine can reach the bound on a flight that would have succeeded. What such a host gets is
+  // `searchOverBudget`, a fact about the body, rather than `noRoute`, which would be a lie about
+  // the ground - and telling those two apart is the whole of why the outcome was split.
+  // Halted rather than asserted to be haltable, for the same reason: on a host that reached the
+  // budget the flight has already answered itself, and this case does not claim which happened.
+  movement.halt()
+  await H.promptly(flying, 'the halted flight')
 })
 
 test('a destination past the reach costs no search at all', async () => {
@@ -623,14 +789,11 @@ test('the simulation runs while a request owns the path and at no other time', a
 })
 
 test('every search a body runs is run under this body own six settings', async () => {
-  // The one case that asks for the production clocks, because they are its subject: every
-  // other route here is driven with [UNSLICED_SEARCH] instead. Nothing about this case reads
-  // the walk's outcome, which is why it can afford them.
-  const { bot, movement } = await placed({ search: POLICY_SEARCH })
+  const { bot, movement } = await placed()
   // The plugin's defaults, which are what these would be if nothing applied a policy. Read
   // first so the assertions below are a change rather than a coincidence.
   assert.notEqual(bot.pathfinder.thinkTimeout, SEARCH_BUDGET_MS)
-  assert.notEqual(bot.pathfinder.tickTimeout, SEARCH_SLICE_MS)
+  assert.notEqual(bot.pathfinder.tickTimeout, NO_SEARCH_SLICE)
   assert.notEqual(bot.pathfinder.searchRadius, SEARCH_RADIUS_BLOCKS)
 
   await H.promptly(movement.moveTo({
@@ -638,7 +801,7 @@ test('every search a body runs is run under this body own six settings', async (
   }), 'the walk')
 
   assert.equal(bot.pathfinder.thinkTimeout, SEARCH_BUDGET_MS)
-  assert.equal(bot.pathfinder.tickTimeout, SEARCH_SLICE_MS)
+  assert.equal(bot.pathfinder.tickTimeout, NO_SEARCH_SLICE)
   assert.equal(bot.pathfinder.searchRadius, SEARCH_RADIUS_BLOCKS)
   assert.equal(bot.pathfinder.enablePathShortcut, false)
   assert.equal(bot.pathfinder.LOSWhenPlacingBlocks, true)
@@ -735,7 +898,7 @@ test('a movement deadline fits inside the idle window its answer travels through
 })
 
 test('the three movement operations answer over a real control connection', async () => {
-  const { body, bot, client, port } = await H.embodied({ movement: UNSLICED_SEARCH })
+  const { body, bot, client, port } = await H.embodied()
   openBody = body
   H.spawned(client)
   // The clock is part of what a sense answer must state, so a body with no reported time
@@ -822,7 +985,7 @@ const ARRIVED_WITHIN = 2
  * the wire rather than the wrapper alone.
  */
 async function driven () {
-  const { body, bot, client, port } = await H.embodied({ movement: UNSLICED_SEARCH })
+  const { body, bot, client, port } = await H.embodied()
   openBody = body
   H.spawned(client)
   client.emit('position', H.positionPacket({

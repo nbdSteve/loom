@@ -29,7 +29,7 @@ const {
   createBody
 } = require('../src/body')
 const { followWorldState } = require('../src/gamestate')
-const { MAX_FRAME_BYTES } = require('../src/protocol')
+const { MAX_FRAME_BYTES, PROTOCOL_VERSION } = require('../src/protocol')
 const {
   AGENT,
   OTHER_AGENT,
@@ -237,7 +237,7 @@ test('a handshake reports the body it is a handshake with', async () => {
     const accepted = await peer.answer(request('handshake', 'h1'))
     assert.equal(accepted.op, 'handshake')
     assert.equal(accepted.requestId, 'h1')
-    assert.equal(accepted.protocol, 1)
+    assert.equal(accepted.protocol, PROTOCOL_VERSION)
     assert.equal(accepted.agentId, AGENT)
     assert.equal(accepted.username, USERNAME)
     // Nothing has been asked of the client yet, so the state is the one it started in.
@@ -383,7 +383,7 @@ test('every refusal the control channel can reach carries its own code', async (
     // reaches on purpose rather than by accident here.
     const cases = [
       ['not json at all', 'malformedFrame'],
-      [request('status', 'r2', { protocol: 2 }), 'unsupportedProtocol'],
+      [request('status', 'r2', { protocol: PROTOCOL_VERSION + 1 }), 'unsupportedProtocol'],
       [request('jump', 'r3'), 'unknownOperation'],
       [request('status', 'r4', { agentId: 'someone.else' }), 'wrongAgent'],
       [request('status', ''), 'invalidField'],
@@ -397,7 +397,7 @@ test('every refusal the control channel can reach carries its own code', async (
       assert.equal(refused.error, code, JSON.stringify(frame))
       // A refusal says who refused and never claims to be an answer.
       assert.equal(refused.agentId, AGENT)
-      assert.equal(refused.protocol, 1)
+      assert.equal(refused.protocol, PROTOCOL_VERSION)
       assert.equal('op' in refused, false, code)
     }
   } finally {

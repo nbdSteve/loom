@@ -73,10 +73,12 @@
  * a flag the library acts on at some later tick, while `setGoal(null)` runs the library's
  * own `resetPath` synchronously: the path is emptied, the A* context is dropped, the three
  * item locks are released, the collision index is cleared and `bot.clearControlStates()` is
- * called - after which `monitorMovement` reaches its own `path.length === 0` branch with no
- * goal and does nothing at all. Loom's four listeners are removed first, so the teardown's
- * own events are never observed. The body then decelerates under physics rather than
- * stopping dead, which is vanilla behaviour and not a live movement control.
+ * called. Loom's four listeners are removed first, so the teardown's own events are never
+ * observed. `monitorMovement` is then never called again either, because the same `settle`
+ * shuts the simulation gate and the plugin stops emitting `physicsTick` - so the body **stops
+ * dead and freezes where it was** rather than decelerating. That is the request scope working
+ * as designed and not a movement control left running: the next accepted request is what
+ * starts the body falling or walking again.
  *
  * **`undefined` out of [createMovement]'s three functions always means *ask again*.** It has
  * four causes and they share that meaning honestly: a movement already owns the path; the
@@ -136,38 +138,66 @@ const MAX_TRAVEL_BLOCKS = MOVE_REACH_BLOCKS * TRAVEL_ALLOWANCE
 const MAX_STALL_RETRIES = 2
 
 /**
- * How long the library may spend searching for one route, in milliseconds.
+ * How long one search may run, in milliseconds, and so how long the process may stall.
  *
- * This is the whole search, across as many ticks as it takes, and reaching it is the
- * library answering `timeout` with the best partial route it found. It is a body-side
- * ceiling rather than a field of the request for the reason the contract gives: a search is
- * a cost to *this process*, and a controller able to raise it could stall the process from
- * outside. Comfortably inside the tightest deadline the wire allows, so a request always
- * has time left to walk something.
+ * **This is a control-plane latency figure and not a search-generosity one.** A search runs to
+ * its end inside a single synchronous call (see [NO_SEARCH_SLICE]), so whatever this number is,
+ * it is how long this process can stop reading its control channel, stop simulating its body and
+ * stop answering every other connection it holds. Reaching it is the library answering `timeout`
+ * with the best partial route it found, which Loom settles as its own `searchOverBudget` outcome
+ * and never as `noRoute`: `noRoute` is the ground's answer, and this is Loom's own bound.
+ *
+ * Chosen from measurements rather than picked, at the bounds this file already enforces. Taken
+ * on one host against the pinned library, over 25 searches each, with the world loaded out to
+ * seven chunk columns each way so the search had room to expand:
+ *
+ *  - A walk to the far edge of [MOVE_REACH_BLOCKS] over open ground visits 32 nodes: 12 ms
+ *    minimum, 15 ms median, 30 ms worst.
+ *  - A flight at the wire's own `MAX_RETREAT_DISTANCE` visits 301 nodes and is the **worst
+ *    search this body can be asked for and still succeed**: 112 ms minimum, 127 ms median,
+ *    172 ms worst. It does not grow with the loaded world, because the separation it has to gain
+ *    is what bounds it.
+ *  - An *unreachable* destination at the full reach exhausts 6105 nodes in 2.7 to 3.0 s. That is
+ *    the stall the previous 4000 ms budget permitted, and it is why the number came down.
+ *
+ * Three times the worst succeeding search is the smallest budget those measurements support: it
+ * covers that search on a host three times slower than the one measured, and it is a fifth of
+ * what an exhausting search would spend.
+ *
+ * **What a wall clock cannot buy, and this one does not pretend to.** The bound is time, while the
+ * thing bounded is work, so on a host that takes the process away mid-search the two stop
+ * agreeing: the flight above measured 1296 ms with sixteen busy processes on twelve cores, and
+ * even a ten-node search - three milliseconds of work - has been seen past this bound on a host
+ * oversubscribed that far *and* running three other suites. The library offers no way to bound a
+ * search by nodes, so a clock is the only lever there is, and the answer such a host gets is
+ * `searchOverBudget`: Loom saying it stopped looking, which is true, rather than `noRoute`, which
+ * would be a claim about ground nothing looked at. That is the whole point of splitting the two,
+ * and it is why `movement.test.js` asserts the *work* a search does wherever it can and the clock
+ * only where the clock is the subject.
  */
-const SEARCH_BUDGET_MS = 4000
+const SEARCH_BUDGET_MS = 516
 
 /**
- * How long the library may spend searching within one physics tick, in milliseconds.
+ * The per-call slice, which Loom deliberately does not have: one search, one call.
  *
- * A tick is 50 ms, and the search runs on the tick. Twenty leaves the majority of every
- * tick to the physics the body's own position depends on, at the cost of spreading a hard
- * search over more ticks - which [SEARCH_BUDGET_MS] is what bounds. The library's own
- * default of 40 is most of a tick.
+ * The library slices a search by wall clock and resumes the remainder on the next physics tick,
+ * and **a resumed search is not the search it interrupted**: `getPathFromTo` runs
+ * `postProcessPath` on the result of every slice, which rewrites the `curPoint` of the very
+ * `Move` nodes the A* context still holds in its open heap and open map. The resumed search then
+ * walks a graph that has moved under it, and can lose the goal it was one pop from and exhaust
+ * itself instead - which arrives as `noPath`, and would be reported as the ground refusing a
+ * route the body was walking most of the way across. For a `flee` that is an agent told there is
+ * nowhere to run while a hostile closes.
  *
- * **The cost of spreading a search is worse than slower, and it is the library's own bug
- * rather than a bound of Loom's.** Exceeding this slice makes the library answer `partial` and
- * resume on the next tick, and the resume is not the search it interrupted: `postProcessPath`
- * rewrites the very `Move` nodes the A* context still holds in its open heap, so a resumed
- * search can lose the goal it was one pop away from and exhaust its own graph instead. That
- * arrives here as `noPath` - reported as `noRoute` - for ground the body has meanwhile walked
- * most of the way across. It is left at twenty because the alternative is a search that can
- * hold a whole tick away from the simulation the body's own position depends on, and because
- * nothing in a bounded scene of Loom's comes near the slice: the searches an in-world proof
- * measured expand a handful of nodes in single-figure milliseconds. What must not depend on it
- * is a *test*, which is why [createMovement] takes both clocks as arguments.
+ * So there is no slice. With none, `compute()` runs to its own end - the goal, an exhausted
+ * graph, or [SEARCH_BUDGET_MS] - inside one call, and a resume is unreachable by construction
+ * rather than merely unlikely. The library checks the slice before the budget in the same loop,
+ * so this has to be strictly greater than the budget for the budget to be the one that answers;
+ * unbounded is the only value that cannot be reached at all.
+ *
+ * The cost is paid by [SEARCH_BUDGET_MS], which is why that number is a latency bound.
  */
-const SEARCH_SLICE_MS = 20
+const NO_SEARCH_SLICE = Number.POSITIVE_INFINITY
 
 /**
  * How far from the start the search may expand, in blocks.
@@ -179,7 +209,7 @@ const SEARCH_SLICE_MS = 20
  * derives its ceiling as the start node's heuristic plus this number and then only applies
  * it while that ceiling is positive - and a flee's goal is inverted, so its start heuristic
  * is negative and the ceiling can come out at or below zero, which disables the radius
- * entirely. [SEARCH_BUDGET_MS] and [SEARCH_SLICE_MS] are the bounds that hold unconditionally.
+ * entirely. [SEARCH_BUDGET_MS] is the bound that holds unconditionally.
  */
 const SEARCH_RADIUS_BLOCKS = 64
 
@@ -363,12 +393,13 @@ function applyMovementPolicy (movements, { sprint }) {
  * body's hands that no request asked for. It is unreachable while `canDig` is false and is
  * stated anyway, for the reason the unread costs are.
  *
- * The two clocks arrive as arguments rather than being read here, because they are the only two
- * of the six that a *caller* has any business owning - see [createMovement].
+ * The order of the two clocks is not the order they are written in and is worth knowing: the
+ * library checks the slice first, so the budget only ever answers because [NO_SEARCH_SLICE] is
+ * a value the slice check cannot reach.
  */
-function applyPathfinderPolicy (finder, { budgetMs, sliceMs }) {
-  finder.thinkTimeout = budgetMs
-  finder.tickTimeout = sliceMs
+function applyPathfinderPolicy (finder) {
+  finder.thinkTimeout = SEARCH_BUDGET_MS
+  finder.tickTimeout = NO_SEARCH_SLICE
   finder.searchRadius = SEARCH_RADIUS_BLOCKS
   finder.enablePathShortcut = false
   finder.LOSWhenPlacingBlocks = true
@@ -383,25 +414,16 @@ function applyPathfinderPolicy (finder, { budgetMs, sliceMs }) {
  * a client to write through and this wrapper does not: [installMovement] is where the real one
  * is built, and a wrapper handed none scopes nothing.
  *
- * **`budgetMs` and `sliceMs` are injected because they are the two numbers in this file that
- * race the host rather than bounding the work.** Both are wall clocks the library reads with
- * `performance.now()`, while the search they bound advances only on physics ticks - so on a
- * loaded machine a search that expands four nodes in three milliseconds can still exceed
- * [SEARCH_SLICE_MS] mid-expansion, and the library then answers `partial` and *resumes on the
- * next tick*. That resume is not equivalent to the search it interrupted: `postProcessPath`
- * rewrites the very `Move` nodes the A* context still holds, so a resumed search can walk the
- * best-effort route it already found and then exhaust its own graph, which arrives here as
- * `noPath` for ground the body was standing on the far side of. Production wants the slice,
- * because a search is a cost to a process that is also simulating a body; a suite that has to
- * answer the same thing on every host cannot afford it, and `movement.test.js` therefore hands
- * one search its whole budget in one slice. The defaults are the policy and are what every
- * body Loom starts runs under.
+ * **The search clocks are deliberately *not* injectable.** They were, for one revision, so that
+ * the suite could buy determinism with a value production never ran - which meant the only case
+ * touching the real numbers was the one whose subject was the numbers themselves. Determinism is
+ * now a property of the policy instead: with no slice there is no resume, so what a search
+ * answers depends on the graph rather than on how often this host schedules a tick, and every
+ * case runs under exactly what a body runs under. See [NO_SEARCH_SLICE].
  */
 function createMovement (bot, {
   now = () => performance.now(),
-  simulation = inertSimulation(),
-  budgetMs = SEARCH_BUDGET_MS,
-  sliceMs = SEARCH_SLICE_MS
+  simulation = inertSimulation()
 } = {}) {
   /**
    * The request that owns the path, or undefined when the body is not moving.
@@ -486,7 +508,7 @@ function createMovement (bot, {
     const state = { travelled: 0, last: from, stalls: 0, seen, settled: false }
     let movements
     try {
-      applyPathfinderPolicy(finder, { budgetMs, sliceMs })
+      applyPathfinderPolicy(finder)
       movements = applyMovementPolicy(new Movements(bot), { sprint })
     } catch {
       return undefined
@@ -573,8 +595,24 @@ function createMovement (bot, {
         settle('arrived')
       }
 
+      /**
+       * The search's own verdict, and the one place the two kinds of failure are told apart.
+       *
+       * `noPath` is the *ground's* answer: the library expanded every node it was allowed to
+       * and none of them was the goal, so `noRoute` is a true statement about the world.
+       * `timeout` is *Loom's* answer: [SEARCH_BUDGET_MS] stopped a search that had not
+       * finished, so nothing is known about the ground at all and `searchOverBudget` says
+       * exactly that. Collapsing the two told a controller the ground refused a route where
+       * the truth was that this process would not spend any longer looking - and for a flight
+       * that reads as nowhere to run, which is an agent standing still with a hostile on it.
+       *
+       * `partial` is unreachable, because there is no slice to exceed; see [NO_SEARCH_SLICE].
+       * It is not settled on for that reason rather than by omission: a partial route is a
+       * search still in progress, and this file has none.
+       */
       function searched (results) {
-        if (results.status === 'noPath' || results.status === 'timeout') settle('noRoute')
+        if (results.status === 'noPath') settle('noRoute')
+        if (results.status === 'timeout') settle('searchOverBudget')
       }
 
       function abandoned (reason) {
@@ -726,9 +764,9 @@ module.exports = {
   MAX_TRAVEL_BLOCKS,
   MOVEMENT_REPORT_PACKETS,
   MOVE_REACH_BLOCKS,
+  NO_SEARCH_SLICE,
   SEARCH_BUDGET_MS,
   SEARCH_RADIUS_BLOCKS,
-  SEARCH_SLICE_MS,
   applyMovementPolicy,
   blocksApart,
   createMovement,

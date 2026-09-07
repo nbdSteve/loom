@@ -37,6 +37,7 @@ const mineflayer = require('mineflayer')
 const { Vec3 } = require('vec3')
 
 const { botOptionsFor, createBody } = require('../src/body')
+const { PROTOCOL_VERSION } = require('../src/protocol')
 const { installMovement } = require('../src/movement')
 
 const AGENT = 'loom.test.body'
@@ -234,9 +235,15 @@ function promptly (waited, what, ms = 5_000) {
   ]).finally(() => clearTimeout(timer))
 }
 
-/** A request of this generation, correlated and addressed to the body under test. */
+/**
+ * A request of the current generation, correlated and addressed to the body under test.
+ *
+ * The generation is read from the codec rather than written here, so a suite never has to be
+ * edited when it moves - and a case whose subject is a *refused* generation states its own
+ * number, which is the only place one belongs.
+ */
 function request (op, requestId, overrides = {}) {
-  return { op, protocol: 1, requestId, agentId: AGENT, ...overrides }
+  return { op, protocol: PROTOCOL_VERSION, requestId, agentId: AGENT, ...overrides }
 }
 
 /** A connected controller that has agreed the protocol generation. */
@@ -305,22 +312,17 @@ function disconnected () {
  * [installMovement] is idempotent, so a suite that installs it again for the wrapper's own
  * sake - `movement.test.js` does - gets this one back rather than a second owner of one path.
  *
- * `movement` is whatever wrapper options this bot's suite needs, and it is *only* settable
- * here: the wrapper is one per bot, and the process builds its own from the same call, so a
- * suite that asked for options after the fact would be handed the one already built. What a
- * suite actually needs it for is the two search clocks - see `movement.test.js`'s own note.
- *
  * The bot is registered for teardown here; see [disconnected] for why that is not
  * optional.
  */
-async function realBot (movement = {}) {
+async function realBot () {
   const client = fakeClient()
   const bot = mineflayer.createBot({
     ...botOptionsFor({ username: USERNAME, minecraft: { host: '127.0.0.1', port: 25565 } }),
     client,
     version: VERSION
   })
-  installMovement(bot, movement)
+  installMovement(bot)
   openBots.add(bot)
   bot.once('end', () => openBots.delete(bot))
   const events = []
@@ -340,13 +342,9 @@ const loadedBot = realBot
  * The bot is built first, because its packets are what put it in the world, and the
  * body is started around it: `createBody` subscribes to `login` and `spawn` on the bot
  * it is handed, so the subscriptions are in place before `spawned` is called.
- *
- * `movement` is taken out rather than passed on, because it belongs to [realBot] and the rest
- * of `overrides` belongs to `createBody`: the process builds its wrapper from the same
- * idempotent call this one does, so options given here are the ones the body will run under.
  */
-async function embodied ({ movement, ...overrides } = {}) {
-  const { bot, client, events } = await realBot(movement)
+async function embodied (overrides = {}) {
+  const { bot, client, events } = await realBot()
   const started = await startedBody({ bot, ...overrides })
   return { ...started, client, events }
 }

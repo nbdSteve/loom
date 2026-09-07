@@ -22,13 +22,19 @@
 package dev.loom.bodycontrol
 
 /**
- * The one protocol generation, mirroring the schema's `const`.
+ * The current protocol generation, mirroring the schema's `const`.
  *
  * A frame naming any other generation is refused rather than interpreted: a later
  * generation may spell the same field differently, and a value read under the wrong
  * generation is worse than a refusal.
+ *
+ * It moved from 1 to 2 when [MoveOutcome] gained [MoveOutcome.SEARCH_OVER_BUDGET]. The
+ * schema's `ControlOperation` description is the authority on why a value the *body*
+ * answers from moves a generation where three whole operations a *controller* asks for did
+ * not: a controller never meets an operation it does not have, and cannot anticipate an
+ * outcome it does not have.
  */
-const val BODY_CONTROL_PROTOCOL_VERSION: Int = 1
+const val BODY_CONTROL_PROTOCOL_VERSION: Int = 2
 
 /** The shortest a requestId or agentId may be, mirroring the schema's `minLength`. */
 private const val CONTROL_ID_MIN_CHARS = 1
