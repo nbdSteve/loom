@@ -84,11 +84,35 @@ const STANDING = Object.freeze([8.5, 64, 8.5])
 /** A deadline no case here means to reach, but which bounds the suite if a route hangs. */
 const AMPLE_MS = 8000
 
-/** How far the small platform reaches from the body, in blocks. See [platform]. */
+/**
+ * How far the small platform reaches from the body, in blocks. See [platform].
+ *
+ * Two gives 25 walkable nodes, and the ground refusing a route off it is measured at 21 to 28 ms
+ * on the host these numbers were taken on - a twentieth of [SEARCH_BUDGET_MS], which is what keeps
+ * `noRoute` the answer on a busy host too.
+ */
 const PLATFORM_RADIUS = 2
 
-/** How many chunk columns each way the widest scene loads. See [openWorld]. */
-const WORLD_SPAN_CHUNKS = 2
+/**
+ * How many chunk columns each way [openWorld] loads for the widest search.
+ *
+ * Four, because that is where the graph stops growing: the widest search the wire admits expands
+ * 4877 nodes at a span of two, 5940 at three and 6115 at four *and* at five. What bounds it past
+ * that is the library's own `maxCost = startNode.h + searchRadius`, not the ground - so a scene
+ * this wide is the whole of what a request can ask a search to look at, and a wider world buys
+ * nothing. See [WIDEST_SEARCH_NODES].
+ */
+const WIDEST_SPAN_CHUNKS = 4
+
+/**
+ * How many chunk columns each way a flight needs, which is fewer.
+ *
+ * A flight's graph is bounded by the separation it has to gain rather than by the radius, and it
+ * measured 301 nodes at every span from two to twelve - so ground enough to walk the full
+ * `MAX_RETREAT_DISTANCE` is ground enough, and eighty-one chunk columns would only be eighty-one
+ * columns of allocation for a suite to build twice.
+ */
+const FLIGHT_SPAN_CHUNKS = 2
 
 /**
  * How far past its budget one search may run before the bound is broken, in milliseconds.
@@ -104,14 +128,36 @@ const WORLD_SPAN_CHUNKS = 2
 const STALL_ALLOWANCE_MS = SEARCH_BUDGET_MS
 
 /**
- * How many nodes the stall scene's graph holds, exhausted end to end.
+ * Where the widest search the wire admits is sent, and how big that search is.
  *
- * Measured against the pinned library, and exact rather than approximate: the same scene and the
- * same policy expand the same graph on every host, which is what makes it the one thing about a
- * search that a loaded machine cannot change. A search the budget stopped must have visited fewer
- * than these, or the case is measuring a graph that ran out rather than a bound that held.
+ * A destination at the far edge of [MOVE_REACH_BLOCKS] and one block up, so it stands in air and
+ * no route reaches it. It is the widest search *any* request can produce, which is an arithmetic
+ * fact rather than a lucky scene: the library prunes a node when `g + h > maxCost` and derives
+ * `maxCost` as the start node's heuristic plus `SEARCH_RADIUS_BLOCKS`, so the graph is largest
+ * when the start heuristic is - and `MOVE_REACH_BLOCKS` is the largest a `moveTo` may name.
+ * Measured across placements at that reach: 6115 nodes here, against 5043 for the same distance
+ * split between the horizontal and the vertical, and 2897 for a destination straight up.
+ *
+ * A `flee` cannot beat it either, and the reason is worth writing down because it looks as though
+ * it should. A flee's inverted goal makes `g + h` roughly zero for every node walked away from
+ * the threat, so the radius prunes nothing at all - but the same inversion means the goal is
+ * *satisfied* by the first node further from the threat than the request's own `distance`, so the
+ * graph is a ball of radius `MAX_RETREAT_DISTANCE` at most, and 301 nodes in practice. Making that
+ * goal unsatisfiable needs a threat far enough away to disable the radius, which is at least
+ * `SEARCH_RADIUS_BLOCKS` off, and a threat that far is already further than any `distance` the
+ * wire allows - so the flight ends on its first pop. The two cannot both be had.
+ *
+ * Exhausting this graph is measured at 2.5 to 3.3 s on an idle host and 3.8 to 5.2 s on a busy
+ * one, against a 516 ms budget. That margin is recorded rather than relied on: no case asserts
+ * *which* of the two endings a real search reached, because the same 6115-node graph measured 447
+ * ms with solid ground under the floor and 3064 ms with air under it - a sevenfold swing from a
+ * block nobody walks on. The endings are proven where they are decidable instead, at the status
+ * seam, and this scene is only ever asked for the stall.
  */
-const EXHAUSTIVE_NODES = 2897
+const WIDEST_SEARCH_DESTINATION = Object.freeze([STANDING[0] + MOVE_REACH_BLOCKS - 0.5, 65, STANDING[2]])
+
+/** How many nodes [WIDEST_SEARCH_DESTINATION] expands when nothing stops the search. */
+const WIDEST_SEARCH_NODES = 6115
 
 /**
  * How many nodes the worst search this body can be asked for *and succeed at* expands.
@@ -482,44 +528,88 @@ test('ground the body cannot reach is answered as no route', async () => {
   assert.ok(report.elapsedMs < AMPLE_MS / 2, `took ${report.elapsedMs}ms`)
 })
 
-test('a search Loom own budget stops says so, and stalls the process for no longer', async () => {
-  // The worst search this body can be asked for: a destination at the very edge of the reach
-  // that nothing reaches, over ground wide enough for the search to expand into. Left to run it
-  // exhausts six thousand nodes in about three seconds of *synchronous* work, which is three
-  // seconds this process would answer no connection and simulate no body - so the budget is a
-  // control-plane latency bound, and this case is where that bound is measured.
-  const { bot, movement } = await placedIn((placedBot) => openWorld(placedBot, WORLD_SPAN_CHUNKS))
+test('the library two failures are two outcomes, and neither may answer for the other', async () => {
+  // The whole of the split, proven where it is decidable *without a clock*. The library's own
+  // status is the input here, so nothing this case says can be changed by how fast a host expands
+  // a node - and it has to be that way round, because on a real search which status arrives is
+  // exactly the race the wall-clock budget cannot win on every host.
+  //
+  // `noPath` is the ground's answer: the library expanded every node it was allowed to and none of
+  // them was the goal. `timeout` is Loom's own budget stopping a search that never learned
+  // anything about the ground. For a flight the second reported as the first is an agent told
+  // there is nowhere to run while a hostile closes, which is why they may not be one outcome.
+  const endings = [['noPath', 'noRoute'], ['timeout', 'searchOverBudget']]
+  for (const [status, outcome] of endings) {
+    const bot = drivable()
+    const movement = createMovement(bot)
+    const walking = movement.moveTo({
+      destination: [8, 64, 0], tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+    })
+    bot.emit('path_update', { status, path: [], visitedNodes: 1, generatedNodes: 1, time: 1 })
+
+    const report = await H.promptly(walking, `the ${status} walk`)
+    assert.equal(report.outcome, outcome, status)
+    // Said in both directions, because one outcome standing in for the other is the defect: a
+    // ground refusal may never arrive as a budget refusal either.
+    const other = endings.find((ending) => ending[0] !== status)[1]
+    assert.notEqual(report.outcome, other, `${status} answered as ${other}`)
+  }
+
+  // And the library's two *non*-endings settle nothing at all. A `success` is answered by the
+  // arrival that follows it, and a `partial` is a search still in progress, which this file has
+  // none of - `movement.js`'s NO_SEARCH_SLICE is why. Each request here is left to its own
+  // deadline, so an outcome other than `timedOut` would be a status that had ended it.
+  for (const status of ['success', 'partial']) {
+    const bot = drivable()
+    const movement = createMovement(bot)
+    const walking = movement.moveTo({
+      destination: [8, 64, 0], tolerance: 0, timeoutMs: 120, sprint: false
+    })
+    bot.emit('path_update', { status, path: [], visitedNodes: 1, generatedNodes: 1, time: 1 })
+
+    assert.equal((await H.promptly(walking, `the ${status} walk`)).outcome, 'timedOut', status)
+  }
+})
+
+test('the widest search the wire admits stalls the process for no longer than its budget', async () => {
+  // The stall bound, and the reason it is stated as an upper bound rather than as an ending: this
+  // is the widest search any request can produce - [WIDEST_SEARCH_DESTINATION] carries the
+  // arithmetic - and left to run it exhausts 6115 nodes in seconds of *synchronous* work, seconds
+  // in which this process answers no connection and simulates no body. What the budget promises is
+  // that the stall is bounded whichever way the search ends, and that is what is asserted, so no
+  // host speed can turn this case red for the wrong reason. Removing the budget turns it red for
+  // the right one.
+  const { bot, movement } = await placedIn((placedBot) => openWorld(placedBot, WIDEST_SPAN_CHUNKS))
   const searches = searchesOf(bot)
-  const unreachable = [STANDING[0], 64 + MOVE_REACH_BLOCKS - 1, STANDING[2]]
-  assert.ok(blocksApart(STANDING, unreachable) < MOVE_REACH_BLOCKS, 'must be inside the reach')
+  assert.ok(
+    blocksApart(STANDING, WIDEST_SEARCH_DESTINATION) < MOVE_REACH_BLOCKS,
+    'the widest search must still be a request the wire admits'
+  )
 
   const report = await H.promptly(movement.moveTo({
-    destination: unreachable, tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
-  }), 'the over-budget walk')
+    destination: WIDEST_SEARCH_DESTINATION, tolerance: 0, timeoutMs: AMPLE_MS, sprint: false
+  }), 'the widest search')
 
-  // Loom's bound stopped it, so Loom says so. `noRoute` would be a claim about the world that
-  // this search never learned anything about, and for a flight it would read as nowhere to run.
-  assert.equal(report.outcome, 'searchOverBudget')
+  // It stands in air, so no route reaches it however long the search is given.
+  assert.notEqual(report.outcome, 'arrived')
   const [search, ...rest] = searches()
   assert.deepEqual(rest, [], 'one search, one call: a resumed search must be unreachable')
-  // `timeout` and never `partial`: with no slice there is nothing for the library to resume, so
-  // the graph `postProcessPath` rewrites can never be searched again.
-  assert.equal(search.status, 'timeout')
+  // `partial` is what a resumed search would report, and there is no slice to produce one.
+  assert.notEqual(search.status, 'partial')
+  // The work, which is the deterministic half: the budget can only make a search stop *earlier*,
+  // so this bound holds on any host and fails if the graph itself grows - a wider radius, a looser
+  // policy or a reach a request may name past the one this scene is built at.
+  assert.ok(search.visited > 0, 'the search must have expanded something')
+  assert.ok(
+    search.visited <= WIDEST_SEARCH_NODES,
+    `the widest search now expands ${search.visited} nodes against ${WIDEST_SEARCH_NODES}`
+  )
   // The stall itself, measured by the library's own clock over the one synchronous call. This is
-  // the number an operator would feel as a control connection going quiet, and a change that
-  // makes a search slower has to fail here rather than in world.
+  // the number an operator feels as a control connection going quiet, and a change that makes a
+  // search slower has to fail here rather than in world.
   assert.ok(
     search.ms < SEARCH_BUDGET_MS + STALL_ALLOWANCE_MS,
     `one search blocked the process for ${Math.round(search.ms)}ms against a ${SEARCH_BUDGET_MS}ms budget`
-  )
-  assert.ok(search.ms >= SEARCH_BUDGET_MS, `the search only ran ${Math.round(search.ms)}ms`)
-  // And it really was the budget that stopped it rather than the graph running out, which is what
-  // makes the bound above a measurement of the *worst* case rather than of an easy one. This is
-  // the deterministic half: how many nodes fit inside the budget is a fact about the host, but how
-  // many the graph holds is a fact about the scene and the policy.
-  assert.ok(
-    search.visited < EXHAUSTIVE_NODES,
-    `the graph ran out at ${search.visited} of ${EXHAUSTIVE_NODES} nodes rather than the budget`
   )
 })
 
@@ -530,7 +620,7 @@ test('the worst search this body can succeed at stays inside the work its budget
   // set, the radius or the goal has to fail here rather than in world, where it arrives as a
   // control connection going quiet or as a flight refused for a reason the ground never gave.
   const { bot, client, movement } = await placedIn(
-    (placedBot) => openWorld(placedBot, WORLD_SPAN_CHUNKS)
+    (placedBot) => openWorld(placedBot, FLIGHT_SPAN_CHUNKS)
   )
   const searches = searchesOf(bot)
   // On top of the body, so the flight has the whole distance to gain: a threat further off is a

@@ -619,6 +619,10 @@ matters because `overTravelled` and `timedOut` are separate outcomes on purpose.
 `MAX_STALL_RETRIES` (2) counts the library's own futility abandonments, which are what a
 wedged body produces, and two is the smallest number that still lets a mob in a doorway be
 walked around.
+Three of those abandonments are about 10.5 s of standing still and the three searches between them
+add at most 1.5 s, so `stalled` is reachable inside the 20 s the wire's widest deadline allows -
+and below about 12 s the deadline answers `timedOut` first, so the deadline a controller names is
+what decides which of the two a wedged body meets.
 **There is no per-call slice, and that is the load-bearing half of the search policy.**
 The library slices a search by wall clock and resumes the remainder on the next physics tick,
 and a resumed search is not the search it interrupted: it re-runs `postProcessPath` on each
@@ -634,16 +638,21 @@ channel, stop simulating its body and stop answering every other connection it h
 It is measured rather than chosen, at the bounds this package already enforces - a walk to the
 far edge of the reach visits 32 nodes in 12 to 30 ms, a flight at the full retreat distance
 visits 301 and is the worst search that can succeed at 112 to 172 ms, and an unreachable
-destination at the full reach exhausts 6105 nodes in 2.7 to 3.0 s.
+destination at the full reach exhausts 6115 nodes in 2.5 to 5.2 s.
 Three times the worst succeeding search is the smallest budget those measurements support, and
 `src/movement.js` states them beside the constant.
 Reaching it is `searchOverBudget` and never `noRoute`, and a heavily loaded host can reach it on
 a search that would have succeeded - which is a fact a controller is told rather than one it is
 lied to about.
-Both are body-side ceilings rather than fields of the request, because a search is a cost to
+The budget is the only ceiling of the two: `NO_SEARCH_SLICE` is deliberately unbounded, so there is
+one number to raise and one that must stay unbounded.
+That ceiling is a body-side one rather than a field of the request, because a search is a cost to
 *this process* and a controller able to raise it could stall the process from outside.
-`test/movement.test.js` measures the worst single search and asserts it against the budget, so a
-change that makes a search slower fails there rather than in world as a quiet control channel.
+`test/movement.test.js` measures the widest search the wire admits and asserts the stall against
+the budget, so a change that makes a search slower fails there rather than in world as a quiet
+control channel - and it proves the `noRoute` against `searchOverBudget` split at the status seam
+rather than by racing a real search against a clock, because which of the two a real search reaches
+depends on the host and the split must not.
 `MAX_DROP_BLOCKS` (3) is below vanilla's own fall-damage threshold, so a body never hurts
 itself walking a route Loom asked for; the library's default of four is exactly the height
 that starts to hurt.

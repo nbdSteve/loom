@@ -129,11 +129,18 @@ const MAX_TRAVEL_BLOCKS = MOVE_REACH_BLOCKS * TRAVEL_ALLOWANCE
  * the bound, and two retries is the smallest number that still lets a genuinely transient
  * obstruction - a mob in a doorway, a block placed under the body - be walked around.
  *
- * The arithmetic is worth stating honestly: three stall windows are about 10.5 s of standing
- * still, and three searches at [SEARCH_BUDGET_MS] could add another 12, which is past the
- * widest deadline the wire allows. So `stalled` is *reachable* rather than guaranteed - a
- * request whose stalls outlast its own deadline is answered `timedOut` instead, and both
- * are true statements about what happened.
+ * The arithmetic is worth restating whenever [SEARCH_BUDGET_MS] moves, because it is what says
+ * whether this outcome can be reached at all. Three stall windows are about 10.5 s of standing
+ * still and the three searches between them add at most three budgets, which is about 1.5 s: some
+ * 12 s in total, against the 20 s `MAX_MOVE_DEADLINE_MS` allows. So `stalled` is reachable at the
+ * widest deadline the wire allows, with about eight seconds to spare - which is a change from the
+ * 4000 ms budget this file used to carry, where the same three searches added 12 s and pushed the
+ * total past every deadline, leaving `stalled` a bound nothing could actually reach.
+ *
+ * What has not changed is that a *shorter* deadline still answers first: below about 12 s a
+ * request runs out of time before it runs out of retries and is answered `timedOut`, and both are
+ * true statements about what happened. So the deadline a controller names is what decides which of
+ * the two bounds a wedged body meets.
  */
 const MAX_STALL_RETRIES = 2
 

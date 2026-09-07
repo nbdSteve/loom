@@ -1273,9 +1273,17 @@ test('a fraction is refused however the frame spells it', () => {
   // all: `JSON.parse` answers a long literal with the nearest double, so the
   // fraction is gone before any check of the number could run. Every one of these
   // rounds to something a value-only check accepts - the first two to `MAX_COUNT`
-  // itself, the last two to exactly `1`, so even a comparison against the protocol
-  // version could not see them.
-  for (const literal of [`${MAX_COUNT}.4`, `${MAX_COUNT}.5`, '1.0000000000000000001', '0.9999999999999999999']) {
+  // itself, the last two to exactly the current generation, so even a comparison
+  // against the protocol version could not see them. The last two are spelled from
+  // `PROTOCOL_VERSION` for that reason rather than written down: spelled against a
+  // *superseded* generation they round to a number the plain comparison refuses
+  // anyway, and the case would pass whether the literal scan worked or not. The
+  // shared `numeric-spellings.json` corpus states the same two.
+  const roundsToTheGeneration = [
+    `${PROTOCOL_VERSION}.0000000000000000001`,
+    `${PROTOCOL_VERSION - 1}.9999999999999999999`
+  ]
+  for (const literal of [`${MAX_COUNT}.4`, `${MAX_COUNT}.5`, ...roundsToTheGeneration]) {
     const line = `{"op":"status","protocol":${PROTOCOL_VERSION},"requestId":"req-2","agentId":"${AGENT}",` +
       `"state":"ready","uptimeMs":${literal},"stateMs":5,"requestsHandled":1}`
     assert.equal(decodeResponse(line).code, 'invalidField', `uptimeMs ${literal}`)
