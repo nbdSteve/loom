@@ -221,9 +221,10 @@ const QUIT_REASON = 'disconnect.quitting'
  * which is the autonomy this process exists without. It is nonetheless the only way a body
  * can walk, because a player's movement in Minecraft is *client*-simulated and there is no
  * "server, please walk me there" packet - so it is loaded by `body/src/movement.js`, which
- * holds its simulation and its position reporting shut unless one accepted `moveTo` or
- * `flee` owns the path. That file's header is the authority on the whole of that scope,
- * including the one part of the plugin's lifetime the library will not let anything stop.
+ * holds its simulation, its position reporting and the control packets a walk sets shut
+ * unless one accepted `moveTo` or `flee` owns the path. That file's header is the authority
+ * on the whole of that scope, including the one part of the plugin's lifetime the library
+ * will not let anything stop, and why the scope needs a second seam beside the packet one.
  * Its *reading* half is unscoped and has to be: the clientbound `position` handler is what
  * moves `bot.entity.position` off the origin and what records the facing a meal is sent
  * with, so every perception and every meal depends on it whether or not anything is
@@ -254,8 +255,13 @@ const QUIT_REASON = 'disconnect.quitting'
  * `keep_alive` minecraft-protocol's own client answers below any plugin
  * (`minecraft-protocol/src/client/keepalive.js`). The third such packet is `physics`'s
  * `teleport_confirm`, which is the same kind of thing for the same reason - an unconfirmed
- * teleport leaves the server ignoring the client - and is the one packet that plugin
- * writes with no request in flight.
+ * teleport leaves the server ignoring the client - and is the one packet of that plugin's
+ * that is *allowed out* with no request in flight. It writes others unasked and always has:
+ * a position report about once a second, and a control packet whenever the pathfinder sets a
+ * control state, which it can still do after the request that owned the path was answered.
+ * Every one of those is dropped at the client seam by `movement.js`, whose header owns the
+ * set and the reasoning, so `teleport_confirm` is a deliberate hole in that drop set rather
+ * than evidence there is none.
  */
 const INTERNAL_REPORTING_PLUGINS = Object.freeze([
   'blocks',

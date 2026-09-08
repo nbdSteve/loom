@@ -24,13 +24,26 @@
  * client's own position roughly once a second, of nobody's asking, which is exactly the
  * autonomy this package refuses. It is loaded here instead, beside the pathfinder, because
  * this is the module that needs it - and [scopedSimulation] holds both halves of it shut,
- * `bot.physicsEnabled` false and every packet in [MOVEMENT_REPORT_PACKETS] dropped at the
+ * `bot.physicsEnabled` false and every packet in [SCOPED_MOVEMENT_PACKETS] dropped at the
  * client seam, unless one accepted request owns the path. The gate is taken at the moment a
  * route is handed to the library and released in [createMovement]'s `settle`, which every
  * ending goes through - so an arrival, a refusal, a deadline, a cancellation, a replacement, a
  * lost connection and a throw from the library all stop it, on one path rather than one per
  * branch. It is released *against the token that took it*, so a settle arriving after a later
  * request has taken the path over stops nothing of that later request's.
+ *
+ * **The invariant is that from the moment a request is answered the process writes no movement
+ * or control packet and holds no control state, and it takes two seams because the settle is
+ * not always the last word.** Wherever the *library* is what ended a request the settle runs
+ * inside a library callback, and the library carries on after that callback returns: on the
+ * search-refusal path it restores the best-effort partial route it found, which makes its own
+ * empty-path early return false, and then looks at, walks and sprints a body whose controller
+ * has already been answered and whose gate is already shut. So the drop set closes the *wire*
+ * against whatever writes - which is why it covers the packets a control state writes and not
+ * only the ones a position report does - and `settle`'s [repaired] closes the *state*, by
+ * checking the teardown once more after the library's tick has finished. Each half is needed:
+ * a dropped packet leaves a body holding `forward` and `sprint` and reporting `isMoving`, and
+ * a cleared control cannot un-write a packet the library already wrote.
  *
  * One part of it is the library's and cannot be scoped: the plugin arms a 50 ms interval on
  * the bot's own `login` and clears it only from `end`, with no supported way to stop and start
@@ -164,8 +177,10 @@ const MAX_STALL_RETRIES = 2
  *    search this body can be asked for and still succeed**: 112 ms minimum, 127 ms median,
  *    172 ms worst. It does not grow with the loaded world, because the separation it has to gain
  *    is what bounds it.
- *  - An *unreachable* destination at the full reach exhausts 6105 nodes in 2.7 to 3.0 s. That is
- *    the stall the previous 4000 ms budget permitted, and it is why the number came down.
+ *  - An *unreachable* destination at the full reach exhausts 6115 nodes in 1.8 to 2.9 s, and up
+ *    to 5.2 s on a loaded host. That is the stall the previous 4000 ms budget permitted, and it
+ *    is why the number came down. The node count is the whole graph a request can produce and
+ *    `movement.test.js`'s own `WIDEST_SEARCH_DESTINATION` carries the arithmetic for it.
  *
  * Three times the worst succeeding search is the smallest budget those measurements support: it
  * covers that search on a host three times slower than the one measured, and it is a fifth of
@@ -231,24 +246,57 @@ const MAX_DROP_BLOCKS = 3
 /**
  * Every packet the client writes to say where its own simulation left the body.
  *
- * A closed set, because it is what [scopedSimulation] drops while nothing owns the path and
- * so is the whole of "the process writes no movement packet unasked". `flying` is in it and is
- * the one a reader would miss: it is the report the plugin writes when neither the position
- * nor the facing changed, which is precisely the unasked heartbeat. `teleport_confirm` is
- * deliberately *not* in it - an unconfirmed teleport leaves the server ignoring the client, so
- * it is the protocol's own reply to something the server did rather than a report of the
+ * `flying` is the one a reader would miss: it is the report the plugin writes when neither the
+ * position nor the facing changed, which is precisely the unasked heartbeat. `teleport_confirm`
+ * is deliberately *not* in it - an unconfirmed teleport leaves the server ignoring the client,
+ * so it is the protocol's own reply to something the server did rather than a report of the
  * body's, and it is written whether or not a request is in flight.
+ *
+ * Position reports are only one of the two kinds of packet a walk produces; see
+ * [MOVEMENT_CONTROL_PACKETS] for the other and [SCOPED_MOVEMENT_PACKETS] for the set the gate
+ * is actually built on.
  */
 const MOVEMENT_REPORT_PACKETS = Object.freeze(['position', 'position_look', 'look', 'flying'])
+
+/**
+ * Every packet the client writes because one of its control states changed.
+ *
+ * `bot.setControlState` is the only writer of either, and it writes for exactly two of the
+ * seven controls: `sprint` is an `entity_action`, and `sneak` is a `player_input` where
+ * `supportFeature('newPlayerInputPacket')` holds and an `entity_action` where it does not.
+ * `forward`, `back`, `left`, `right` and `jump` are simulated locally and write nothing of
+ * their own - they reach the server as the position reports above - which is why they are
+ * still *state* worth clearing even though they are silent.
+ *
+ * These are here because the library sets a control after the callback that ended the request
+ * returned, so a set of report packets alone let an unasked `entity_action` out with nothing
+ * owning the path and no matching stop behind it. See the module header.
+ */
+const MOVEMENT_CONTROL_PACKETS = Object.freeze(['entity_action', 'player_input'])
+
+/**
+ * Both kinds at once, and the whole of "the process writes no movement packet unasked".
+ *
+ * A closed set, because it is what [scopedSimulation] drops while nothing owns the path. The
+ * union is the enforced statement rather than either half: the two halves are named separately
+ * only because they fail differently and are measured differently, and a suite that counted
+ * one of them as the whole would have missed exactly the packet that escaped.
+ */
+const SCOPED_MOVEMENT_PACKETS = Object.freeze([
+  ...MOVEMENT_REPORT_PACKETS,
+  ...MOVEMENT_CONTROL_PACKETS
+])
 
 /**
  * The gate that makes the client's simulation a request's rather than the process's.
  *
  * Two halves, because the plugin has two and each is reached by its own branch of its own
  * interval: `bot.physicsEnabled` is what gates the step simulation and the `physicsTick` it
- * emits, and the packet filter is what gates the position report - which the plugin writes on
- * a branch `physicsEnabled` never reaches, so turning the simulation off alone still left a
- * `position` packet going out once a second with nothing asking for it.
+ * emits, and the packet filter is what gates everything the plugin writes - the position
+ * report, which it writes on a branch `physicsEnabled` never reaches, so turning the
+ * simulation off alone still left a `position` packet going out once a second with nothing
+ * asking for it, and the control packets, which the *pathfinder* causes it to write from
+ * inside the tick that ended the request. See the module header for the second of those.
  *
  * The filter is installed once, on the client, and is a *drop* rather than a refusal: the
  * plugin has no error path for a packet it could not send, and there is nothing to tell it
@@ -267,7 +315,7 @@ function scopedSimulation (bot) {
   const reported = client.write.bind(client)
   let owner
   client.write = (name, parameters) => {
-    if (owner === undefined && MOVEMENT_REPORT_PACKETS.includes(name)) return undefined
+    if (owner === undefined && SCOPED_MOVEMENT_PACKETS.includes(name)) return undefined
     return reported(name, parameters)
   }
   return {
@@ -541,6 +589,38 @@ function createMovement (bot, {
       }
 
       /**
+       * The teardown, checked once more after the library has finished with the tick.
+       *
+       * [settle] runs inside a library callback wherever the *library* is what ended the
+       * request, and the library carries on after that callback returns - the module header
+       * has the whole of what it then does on the search-refusal path. So the state half of
+       * the invariant is not established by the settle alone, and this is where it becomes so:
+       * a route the library put back is dropped, and dropping it is what clears the controls,
+       * for the reason [walk]'s own cancellation note gives.
+       *
+       * Three properties, each load-bearing. A **microtask**, because that is the first moment
+       * the library's synchronous tick is certainly over and it is still ahead of the `resolve`
+       * below, so "from the moment a request is answered" is literally true rather than nearly
+       * so - and because a refusal must reach its controller when it is decided rather than a
+       * tick later, which rules out deferring the answer instead. Keyed on the **run token**,
+       * through the `running` slot this settle cleared only if the path was still its own: a
+       * later request that has taken the path over owns the controls, and a stale settle may
+       * not clear a control that request set. And **conditional on there being residue**, so
+       * the endings the library does tidy up after itself pass through as a no-op rather than
+       * handing the library a second goal to report - an arrival clears the controls in
+       * `fullStop` after the emit that settled it, and a stall in the `resetPath` whose own
+       * `path_reset` settled it.
+       */
+      function repaired () {
+        if (running !== undefined) return
+        try {
+          if (finder.isMoving()) finder.setGoal(null)
+        } catch {
+          // Nothing to report and nothing to log: see [walk]'s header.
+        }
+      }
+
+      /**
        * The one ending, whatever ended it.
        *
        * Every outcome this request can reach after it took the path comes through here - the
@@ -554,6 +634,10 @@ function createMovement (bot, {
        * things that must not be skipped are after it: a throw from the library here would
        * otherwise leave the gate open and the promise unsettled, so the request would never be
        * answered and the body would keep simulating with nothing owning it.
+       *
+       * [repaired] is queued last because this teardown is not always the last word - see its
+       * own note - and queued rather than called because what it has to outlast is the library
+       * frame this function is running inside.
        */
       function settle (outcome) {
         if (state.settled) return
@@ -570,6 +654,7 @@ function createMovement (bot, {
         }
         simulation.release(owner)
         if (running?.owner === owner) running = undefined
+        queueMicrotask(repaired)
         resolve(report(outcome))
       }
 
@@ -769,9 +854,11 @@ module.exports = {
   MAX_DROP_BLOCKS,
   MAX_STALL_RETRIES,
   MAX_TRAVEL_BLOCKS,
+  MOVEMENT_CONTROL_PACKETS,
   MOVEMENT_REPORT_PACKETS,
   MOVE_REACH_BLOCKS,
   NO_SEARCH_SLICE,
+  SCOPED_MOVEMENT_PACKETS,
   SEARCH_BUDGET_MS,
   SEARCH_RADIUS_BLOCKS,
   applyMovementPolicy,

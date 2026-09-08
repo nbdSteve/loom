@@ -353,10 +353,22 @@ the slot the server restates. The second is one timer and it is the client libra
 Mineflayer's `physics` plugin arms a 50 ms interval on the bot's own `login` and clears it
 only when the connection ends, with no supported way to stop and start it again - so that
 interval is unavoidable and is instead made *inert*. With no `moveTo` or `flee` in flight the
-body is not stepped, no `physicsTick` is emitted, and every packet that would report where a
-step left the body is dropped before it reaches the socket. `src/movement.js` owns that scope
+body is not stepped, no `physicsTick` is emitted, and every packet the client writes to move
+the body or to say where a step left it is dropped before it reaches the socket - the position
+reports and the two packets a control state writes alike. `src/movement.js` owns that scope
 and `test/movement.test.js` proves it by counting simulated ticks and written packets across
 every way a request can end, rather than by reading the source.
+**The scope needs a second seam beside the wire, because a settle is not always the last word.**
+Where the *library* is what ended a request the settle runs inside a library callback, and the
+library carries on after that callback returns: on the search-refusal path it restores the
+best-effort partial route it found and then looks at, walks and sprints a body whose controller
+has already been answered.
+So the drop set closes the wire against whatever writes, and the settle checks its own teardown
+once more after the library's tick, so no control is left held and the library is left holding no
+route.
+Each half is needed and neither is enough: a dropped packet still leaves a body holding `forward`
+and `sprint` and reporting `isMoving`, and a cleared control cannot un-write a packet the library
+already wrote.
 The consequence is deliberate: a body the server left in mid-air stays there until a request
 owns it. Falling is simulation, and simulation is a request's.
 
@@ -638,7 +650,8 @@ channel, stop simulating its body and stop answering every other connection it h
 It is measured rather than chosen, at the bounds this package already enforces - a walk to the
 far edge of the reach visits 32 nodes in 12 to 30 ms, a flight at the full retreat distance
 visits 301 and is the worst search that can succeed at 112 to 172 ms, and an unreachable
-destination at the full reach exhausts 6115 nodes in 2.5 to 5.2 s.
+destination at the full reach exhausts 6115 nodes in 1.8 to 2.9 s, and up to 5.2 s on a loaded
+host.
 Three times the worst succeeding search is the smallest budget those measurements support, and
 `src/movement.js` states them beside the constant.
 Reaching it is `searchOverBudget` and never `noRoute`, and a heavily loaded host can reach it on

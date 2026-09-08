@@ -37,8 +37,10 @@ const { Vec3 } = require('vec3')
 const {
   MAX_STALL_RETRIES,
   MAX_TRAVEL_BLOCKS,
+  MOVEMENT_CONTROL_PACKETS,
   MOVEMENT_REPORT_PACKETS,
   MOVE_REACH_BLOCKS,
+  SCOPED_MOVEMENT_PACKETS,
   SEARCH_BUDGET_MS,
   SEARCH_RADIUS_BLOCKS,
   NO_SEARCH_SLICE,
@@ -68,6 +70,10 @@ const CONTROLS = Object.freeze([
  * packets that reports where that simulation left the body. Reading both is what makes
  * "the simulation is a request's" a measurement rather than a claim about a plugin table -
  * turning one off and leaving the other on is exactly the half-fix this counts against.
+ *
+ * The report packets only, deliberately: the *control* packets the gate also drops are written
+ * by a control state changing rather than by a step, so counting them here would fold two
+ * different things into one reading. `refusedSearchHeldNothing` is where those are counted.
  */
 function simulation (bot, client) {
   const counted = { ticks: 0 }
@@ -92,6 +98,21 @@ const AMPLE_MS = 8000
  * `noRoute` the answer on a busy host too.
  */
 const PLATFORM_RADIUS = 2
+
+/**
+ * Every node a search off [platform] can reach, which is the platform's own tiles and no more.
+ *
+ * The one graph in this file that a real search is *certain* to exhaust, which is what makes it
+ * the place a graph-size pin belongs. An exhausted search visited every node it could build, so
+ * asserting the count *exactly* says both halves at once: the search reached all of the ground
+ * and none of the air. Measured at 25 against this radius, and at 49 against a radius of three,
+ * so the assertion tracks the graph rather than merely bounding it.
+ *
+ * The same assertion against the widest search's own ceiling could say neither, because the
+ * budget stops that search at about a fifth of its graph - so a growth of any size still
+ * satisfies it. See [WIDEST_SEARCH_DESTINATION].
+ */
+const PLATFORM_NODES = ((2 * PLATFORM_RADIUS) + 1) ** 2
 
 /**
  * How many chunk columns each way [openWorld] loads for the widest search.
@@ -147,17 +168,19 @@ const STALL_ALLOWANCE_MS = SEARCH_BUDGET_MS
  * `SEARCH_RADIUS_BLOCKS` off, and a threat that far is already further than any `distance` the
  * wire allows - so the flight ends on its first pop. The two cannot both be had.
  *
- * Exhausting this graph is measured at 2.5 to 3.3 s on an idle host and 3.8 to 5.2 s on a busy
- * one, against a 516 ms budget. That margin is recorded rather than relied on: no case asserts
- * *which* of the two endings a real search reached, because the same 6115-node graph measured 447
- * ms with solid ground under the floor and 3064 ms with air under it - a sevenfold swing from a
- * block nobody walks on. The endings are proven where they are decidable instead, at the status
- * seam, and this scene is only ever asked for the stall.
+ * Exhausting this graph is measured at 1.8 to 2.9 s, and up to 5.2 s on a loaded host, against a
+ * 516 ms budget. That margin is recorded rather than relied on, and it is deliberately *not* what
+ * any assertion here rests on: no case asserts which of the two endings a real search reached,
+ * because the same 6115-node graph measured 447 ms with solid ground under the floor and 3064 ms
+ * with air under it - a sevenfold swing from a block nobody walks on. The endings are proven where
+ * they are decidable instead, at the status seam, and this scene is only ever asked for the stall
+ * and for what a refused search leaves behind.
+ *
+ * The node count is a *measurement* here rather than a pin, for the reason [PLATFORM_NODES]
+ * gives: under the production budget this search is stopped at a fraction of the graph, so an
+ * assertion against 6115 would be satisfied by a graph of any size at all.
  */
 const WIDEST_SEARCH_DESTINATION = Object.freeze([STANDING[0] + MOVE_REACH_BLOCKS - 0.5, 65, STANDING[2]])
-
-/** How many nodes [WIDEST_SEARCH_DESTINATION] expands when nothing stops the search. */
-const WIDEST_SEARCH_NODES = 6115
 
 /**
  * How many nodes the worst search this body can be asked for *and succeed at* expands.
@@ -293,8 +316,11 @@ function openWorld (bot, span) {
  * A bot whose pathfinder is a recorder, for the two outcomes a real route cannot reach here.
  *
  * Only what `movement.js` reads: the registry a `Movements` is built from, the entity whose
- * position every measurement is taken from, the entity table a flee resolves through, and the
- * two setters. `goals` and `movements` are what the library would have been handed.
+ * position every measurement is taken from, the entity table a flee resolves through, the two
+ * setters, and `isMoving`. `goals` and `movements` are what the library would have been handed.
+ *
+ * `isMoving` answers false because a recorder never holds a route, which is what a settle reads
+ * it for: the residue repair is a no-op against a library that put nothing back.
  */
 function drivable ({ x = 0, y = 64, z = 0 } = {}) {
   const bot = new EventEmitter()
@@ -304,6 +330,7 @@ function drivable ({ x = 0, y = 64, z = 0 } = {}) {
   bot.pathfinder = {
     goals: [],
     movements: undefined,
+    isMoving () { return false },
     setGoal (goal) { this.goals.push(goal) },
     setMovements (movements) { this.movements = movements }
   }
@@ -522,6 +549,10 @@ test('ground the body cannot reach is answered as no route', async () => {
   // reported `noPath`, which is the only status this outcome may be settled on. Loom's own
   // budget stopping a search is `searchOverBudget` and is the case below.
   assert.deepEqual(searches().map((search) => search.status), ['noPath'])
+  // The graph, exactly, which is the one place in this file a node count bites: an exhausted
+  // search visited every node it could build, so this says the search reached all of the
+  // platform's tiles and none of the air off it. See [PLATFORM_NODES].
+  assert.deepEqual(searches().map((search) => search.visited), [PLATFORM_NODES])
   // Settled on the search's own verdict rather than waited out, which is what keeps it
   // distinct from a timeout: a route the ground refused is answered in well under the
   // deadline it was given.
@@ -596,20 +627,94 @@ test('the widest search the wire admits stalls the process for no longer than it
   assert.deepEqual(rest, [], 'one search, one call: a resumed search must be unreachable')
   // `partial` is what a resumed search would report, and there is no slice to produce one.
   assert.notEqual(search.status, 'partial')
-  // The work, which is the deterministic half: the budget can only make a search stop *earlier*,
-  // so this bound holds on any host and fails if the graph itself grows - a wider radius, a looser
-  // policy or a reach a request may name past the one this scene is built at.
-  assert.ok(search.visited > 0, 'the search must have expanded something')
-  assert.ok(
-    search.visited <= WIDEST_SEARCH_NODES,
-    `the widest search now expands ${search.visited} nodes against ${WIDEST_SEARCH_NODES}`
-  )
-  // The stall itself, measured by the library's own clock over the one synchronous call. This is
-  // the number an operator feels as a control connection going quiet, and a change that makes a
-  // search slower has to fail here rather than in world.
+  // The stall itself, measured by the library's own clock over the one synchronous call, and the
+  // whole of what this case asserts. This is the number an operator feels as a control connection
+  // going quiet, and a change that makes a search slower has to fail here rather than in world.
+  //
+  // Nothing here is said about the graph or about which of the two endings the search reached. A
+  // node-count bound belongs where a search is certain to exhaust, which is [PLATFORM_NODES], and
+  // an ending belongs at the status seam - see the case above and the two below.
   assert.ok(
     search.ms < SEARCH_BUDGET_MS + STALL_ALLOWANCE_MS,
     `one search blocked the process for ${Math.round(search.ms)}ms against a ${SEARCH_BUDGET_MS}ms budget`
+  )
+})
+
+/**
+ * Asserts a refused search left the body holding nothing at all, and answers the report.
+ *
+ * The two search refusals are the only endings the library settles from *inside* its own tick,
+ * and it does not stop when the callback that settled it returns: it puts the best-effort partial
+ * route it found back on itself, which makes its own empty-path early return false, and then
+ * looks at, walks and sprints a body whose controller has already been answered and whose
+ * simulation gate is already shut. Driven at the real library with `sprint: true`, because
+ * `sprint` is the control whose packet escaped, and asserted from all four sides at once - the
+ * wire, the controls, the library's own answer to "is this body moving", and the simulation.
+ *
+ * Neither scene walks a step, which is what makes the packet count assertable as zero rather than
+ * as a difference: the search is refused before the body has a route, so *every* control packet in
+ * the scene is one the process wrote with nothing owning the path.
+ *
+ * Which of the two refusals arrived is asserted as the pair and never as one of them, for the rule
+ * the file header carries: a real search's ending is a race between a wall clock and a graph and
+ * the host decides it. The subject here is what an ending left behind, which is the same either
+ * way; the ending itself is proven at the status seam, and the ground's own refusal in the bounded
+ * scene above.
+ */
+async function refusedSearchHeldNothing (buildWorld, destination, why) {
+  const { bot, client, movement } = await placedIn(buildWorld)
+  const controlPackets = () =>
+    client.writes.filter((write) => MOVEMENT_CONTROL_PACKETS.includes(write.name))
+  const movementPackets = () =>
+    client.writes.filter((write) => SCOPED_MOVEMENT_PACKETS.includes(write.name)).length
+
+  const report = await H.promptly(movement.moveTo({
+    destination, tolerance: 0, timeoutMs: AMPLE_MS, sprint: true
+  }), `the search ${why}`)
+
+  assert.ok(
+    ['noRoute', 'searchOverBudget'].includes(report.outcome),
+    `${why}: the search answered ${report.outcome} rather than either refusal`
+  )
+  assert.deepEqual(controlPackets(), [], `${why}: no control packet may reach the wire`)
+  for (const control of CONTROLS) {
+    assert.equal(bot.controlState[control], false, `${why}: ${control} was left set`)
+  }
+  assert.equal(bot.pathfinder.isMoving(), false, `${why}: the library was left holding a route`)
+  assert.equal(bot.physicsEnabled, false, `${why}: the simulation was left running`)
+  // And it stays that way over several turns of the plugin's own 50 ms interval, which is what
+  // separates "the body was left still" from "the body had not started yet". The whole scoped set
+  // rather than the control half, because a route the library was left holding would report a
+  // position as well as walking: the gate is one statement about both.
+  const settled = movementPackets()
+  await H.settled(H.WATCHED_MS)
+  assert.deepEqual(controlPackets(), [], `${why}: no control packet may follow the answer`)
+  assert.equal(movementPackets(), settled, `${why}: no movement packet may follow the answer`)
+  for (const control of CONTROLS) {
+    assert.equal(bot.controlState[control], false, `${why}: ${control} came back on`)
+  }
+  return report
+}
+
+test('a search off the end of the ground leaves the body holding nothing', async () => {
+  // The scene the ground refuses, which on any host measured answers `noRoute` because its work is
+  // bounded to [PLATFORM_NODES] expansions.
+  await refusedSearchHeldNothing(
+    (bot) => platform(bot, PLATFORM_RADIUS),
+    [STANDING[0] + PLATFORM_RADIUS + 4, 64, STANDING[2]],
+    'off the end of the ground'
+  )
+})
+
+test('the widest search the wire admits leaves the body holding nothing', async () => {
+  // And the scene the budget refuses, which is the same ending reached from the other side: this
+  // graph exhausts seconds past the budget on every host measured. Both are driven because the
+  // library restores its partial route on either status, and a fix that covered one would look
+  // exactly like a fix that covered both.
+  await refusedSearchHeldNothing(
+    (bot) => openWorld(bot, WIDEST_SPAN_CHUNKS),
+    WIDEST_SEARCH_DESTINATION,
+    'at the widest reach'
   )
 })
 
